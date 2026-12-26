@@ -82,7 +82,15 @@ export function App() {
     displayName: 'Meera Nair',
     role: 'dispatcher'
   });
-  const [activeNav, setActiveNav] = useState<NavTab>('Dashboard');
+  const [activeNav, setActiveNav] = useState<NavTab>(() => {
+    if (typeof window !== 'undefined') {
+      const mode = new URLSearchParams(window.location.search).get('mode');
+      if (mode === 'phone') return 'Phone Sim';
+      if (mode === 'responder') return 'Responder view';
+      if (mode === 'hospital') return 'Hospital view';
+    }
+    return 'Dashboard';
+  });
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [autoDispatchDemo, setAutoDispatchDemo] = useState(false);
 

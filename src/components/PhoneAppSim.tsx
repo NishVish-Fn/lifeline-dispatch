@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   APK_SYNTHETIC_TRACES,
   buildApkIncidentFromAnalysis,
@@ -30,8 +30,17 @@ export function PhoneAppSim({ onOpenDashboard }: PhoneAppSimProps) {
   const [escalatedSent, setEscalatedSent] = useState(false);
   const [statusLog, setStatusLog] = useState<string[]>([]);
 
+  // Real hardware phone sensors (DeviceMotion + Geolocation when opened on a phone)
+  const [liveSensorsOn, setLiveSensorsOn] = useState(false);
+  const [liveGForce, setLiveGForce] = useState(1.0);
+  const [livePeakG, setLivePeakG] = useState(1.0);
+  const [liveGyroDps, setLiveGyroDps] = useState(0);
+  const [liveCoords, setLiveCoords] = useState<{ lat: number; lng: number; acc: number } | null>(null);
+  const [shakeThresholdG, setShakeThresholdG] = useState(2.6);
+  const lastLiveTriggerRef = useRef(0);
+
   const pushLog = (msg: string) =>
-    setStatusLog((prev) => [`${new Date().toLocaleTimeString('en-IN', { hour12: false })} — ${msg}`, ...prev].slice(0, 12));
+    setStatusLog((prev) => [`${new Date().toLocaleTimeString('en-IN', { hour12: false })} — ${msg}`, ...prev].slice(0, 14));
 
   const postToLocalNotify = async (payload: RawApkIncidentPayload) => {
     const resp = await fetch('/notify', {
@@ -57,17 +66,21 @@ export function PhoneAppSim({ onOpenDashboard }: PhoneAppSimProps) {
   ): RawApkIncidentPayload => {
     const spot = BENGALURU_SPOTS[spotIdx];
     const now = Date.now();
+    const chosenLat = liveCoords ? liveCoords.lat : spot.lat;
+    const chosenLng = liveCoords ? liveCoords.lng : spot.lng;
+    const chosenAcc = liveCoords ? liveCoords.acc : gpsMode === 'inaccurate' ? 185 : 11;
+
     const base = analysis
       ? buildApkIncidentFromAnalysis(analysis, { incidentId: incId, userResponse, nowMs: now })
       : {
           incidentId: incId,
-          userId: 'phone-sim-user',
-          displayName: 'Phone Sim Rider',
+          userId: 'phone-live-reporter',
+          displayName: liveCoords ? 'Real Phone Sensor User' : 'Phone Sim Rider',
           eventTimestampIso: new Date(now - 10_000).toISOString(),
           escalationTimestampIso: new Date(now).toISOString(),
-          latitude: spot.lat,
-          longitude: spot.lng,
-          locationAccuracyMeters: 12,
+          latitude: chosenLat,
+          longitude: chosenLng,
+          locationAccuracyMeters: chosenAcc,
           locationTimestampEpochMs: now - 2_000,
           priority: 'CRITICAL',
           score: 94,
@@ -79,14 +92,86 @@ export function PhoneAppSim({ onOpenDashboard }: PhoneAppSimProps) {
     return {
       ...base,
       incidentId: incId,
-      displayName: 'Phone Sim Rider (Workaround)',
-      latitude: gpsMode === 'missing' ? null : spot.lat,
-      longitude: gpsMode === 'missing' ? null : spot.lng,
-      locationAccuracyMeters: gpsMode === 'missing' ? null : gpsMode === 'inaccurate' ? 185 : 11,
-      locationTimestampEpochMs: gpsMode === 'missing' ? null : now - 2_000,
+      displayName: liveCoords ? 'Real Phone Sensor User' : 'Phone Sim Rider',
+      latitude: gpsMode === 'missing' && !liveCoords ? null : chosenLat,
+      longitude: gpsMode === 'missing' && !liveCoords ? null : chosenLng,
+      locationAccuracyMeters: gpsMode === 'missing' && !liveCoords ? null : chosenAcc,
+      locationTimestampEpochMs: gpsMode === 'missing' && !liveCoords ? null : now - 2_000,
       userResponse,
       state
     };
+  };
+
+  // Real smartphone hardware IMU & GPS listener
+  useEffect(() => {
+    if (!liveSensorsOn) return;
+
+    let geoWatchId: number | null = null;
+    if ('geolocation' in navigator) {
+      geoWatchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          setLiveCoords({
+            lat: Number(pos.coords.latitude.toFixed(6)),
+            lng: Number(pos.coords.longitude.toFixed(6)),
+            acc: Math.round(pos.coords.accuracy)
+          });
+        },
+        (err) => pushLog(`GPS permission/signal note: ${err.message} (using selected Bengaluru fallback)`),
+        { enableHighAccuracy: true, maximumAge: 5000 }
+      );
+    }
+
+    const onMotion = (e: DeviceMotionEvent) => {
+      const a = e.accelerationIncludingGravity ?? e.acceleration;
+      if (!a) return;
+      const g = Math.hypot(a.x ?? 0, a.y ?? 0, a.z ?? 0) / 9.80665;
+      const rot = e.rotationRate;
+      const gyro = rot ? Math.hypot(rot.alpha ?? 0, rot.beta ?? 0, rot.gamma ?? 0) : 0;
+      setLiveGForce(Number(g.toFixed(2)));
+      setLivePeakG((prev) => Math.max(prev, Number(g.toFixed(2))));
+      setLiveGyroDps(Number(gyro.toFixed(0)));
+
+      if (g >= shakeThresholdG && Date.now() - lastLiveTriggerRef.current > 15_000) {
+        lastLiveTriggerRef.current = Date.now();
+        const incId = `INC-PHONE-${String(Date.now()).slice(-5)}`;
+        setActiveIncidentId(incId);
+        setEscalatedSent(false);
+        setCountdownSec(10);
+        pushLog(`REAL PHONE IMPACT (${g.toFixed(2)} g >= ${shakeThresholdG} g) — 10 s safety check started!`);
+      }
+    };
+
+    window.addEventListener('devicemotion', onMotion);
+    return () => {
+      window.removeEventListener('devicemotion', onMotion);
+      if (geoWatchId !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(geoWatchId);
+      }
+    };
+  }, [liveSensorsOn, shakeThresholdG]);
+
+  const handleToggleRealSensors = async () => {
+    if (liveSensorsOn) {
+      setLiveSensorsOn(false);
+      pushLog('Stopped real phone hardware sensors.');
+      return;
+    }
+    // iOS Safari permission prompt if applicable
+    const dm = DeviceMotionEvent as unknown as { requestPermission?: () => Promise<string> };
+    if (typeof dm?.requestPermission === 'function') {
+      try {
+        const perm = await dm.requestPermission();
+        if (perm !== 'granted') {
+          pushLog('Motion sensor permission denied by browser.');
+          return;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    setLivePeakG(1.0);
+    setLiveSensorsOn(true);
+    pushLog('Listening to real phone accelerometer + gyroscope + GPS! Shake/drop-test firmly to trigger.');
   };
 
   // Countdown ticker mirroring APK VerificationController
@@ -159,19 +244,66 @@ export function PhoneAppSim({ onOpenDashboard }: PhoneAppSimProps) {
   return (
     <div className="page-container">
       <div className="responder-wrap">
+        {/* Live Hardware Sensors Card (works when opened directly on a physical smartphone!) */}
         <section className="panel-card">
           <div className="panel-card-head">
-            <h2>Citizen Phone Simulator (Standalone APK Workaround)</h2>
-            <span className="badge badge-green">Zero accounts · Uses local /notify</span>
+            <h2>Live Phone Hardware Reporter (Real Phone → Website)</h2>
+            <span className={`badge ${liveSensorsOn ? 'badge-green' : 'badge-neutral'}`}>
+              {liveSensorsOn ? 'IMU + GPS Active' : 'Standby'}
+            </span>
           </div>
           <div className="panel-card-body">
-            <div className="alert-box alert-box-amber">
-              <strong>Workaround mode:</strong> Simulates your friend&apos;s Android app (`com.lifeline.poc`) directly in the browser and posts real payloads to <code>POST /notify</code> without needing a phone, USB cable, Firebase, or Cloudflare account.
+            <p style={{ marginTop: 0, fontSize: 12.5, color: '#4a535e' }}>
+              Open this page directly on your phone browser (with <code>/?mode=phone</code>) to stream your physical phone&apos;s real accelerometer, gyroscope, and GPS directly to the control room via <code>POST /notify</code>.
+            </p>
+            <div className="alert-box alert-box-amber" style={{ marginBottom: 10 }}>
+              <strong>Browser sensor policy:</strong> Android Chrome / iOS Safari require <code>https://</code> or <code>http://127.0.0.1:5173/?mode=phone</code> (via USB <code>adb reverse tcp:5173 tcp:5173</code>) to unlock live hardware GPS &amp; IMU. Over plain Wi-Fi <code>http://192.168.29.4:5173/?mode=phone</code>, <strong>Instant Manual SOS</strong> and <strong>APK sensor trace checks</strong> transmit live immediately.
             </div>
+            <div className="action-row" style={{ alignItems: 'center', marginBottom: 10 }}>
+              <button
+                type="button"
+                className={`touch-btn ${liveSensorsOn ? 'is-yes' : 'is-no'}`}
+                onClick={() => void handleToggleRealSensors()}
+              >
+                {liveSensorsOn ? 'Stop Live Phone Sensors' : 'Start Live Phone IMU + GPS'}
+              </button>
+              <label style={{ fontSize: 12 }}>
+                Impact trigger (g):{' '}
+                <input
+                  type="number"
+                  step="0.2"
+                  min="1.4"
+                  max="6.0"
+                  className="select-inline"
+                  style={{ width: 64 }}
+                  value={shakeThresholdG}
+                  onChange={(e) => setShakeThresholdG(Number(e.target.value))}
+                />
+              </label>
+            </div>
+            <div className="kpi-inline-group">
+              <span className="kpi-inline"><span className="kpi-inline-label">Live G:</span> <span className="kpi-inline-value tabular">{liveGForce} g</span></span>
+              <span className="kpi-inline"><span className="kpi-inline-label">Peak G:</span> <span className="kpi-inline-value tabular">{livePeakG} g</span></span>
+              <span className="kpi-inline"><span className="kpi-inline-label">Gyro:</span> <span className="kpi-inline-value tabular">{liveGyroDps} deg/s</span></span>
+              <span className="kpi-inline">
+                <span className="kpi-inline-label">Phone GPS:</span>{' '}
+                <span className="kpi-inline-value tabular">
+                  {liveCoords ? `${liveCoords.lat}, ${liveCoords.lng} (±${liveCoords.acc} m)` : 'Not locked'}
+                </span>
+              </span>
+            </div>
+          </div>
+        </section>
 
+        <section className="panel-card">
+          <div className="panel-card-head">
+            <h2>APK Sensor Trace &amp; SOS Sender (`POST /notify`)</h2>
+            <span className="badge badge-green">Zero accounts · Direct transmit</span>
+          </div>
+          <div className="panel-card-body">
             <div className="form-grid" style={{ marginBottom: 12 }}>
               <div>
-                <label className="field-label" htmlFor="ph-spot">Simulated rider location</label>
+                <label className="field-label" htmlFor="ph-spot">Fallback rider location</label>
                 <select
                   id="ph-spot"
                   className="select-input"
@@ -212,13 +344,13 @@ export function PhoneAppSim({ onOpenDashboard }: PhoneAppSimProps) {
             </div>
 
             <div className="action-row" style={{ marginBottom: 12 }}>
-              <button type="button" className="btn btn-primary" onClick={() => void handleTriggerSensor()}>
-                Trigger sensor check (10 s countdown)
+              <button type="button" className="touch-btn" onClick={() => void handleTriggerSensor()}>
+                Trigger sensor check (10 s)
               </button>
-              <button type="button" className="btn btn-danger-outline" onClick={handleManualSos}>
+              <button type="button" className="touch-btn is-yes" onClick={handleManualSos}>
                 Instant Manual SOS (HELP)
               </button>
-              <button type="button" className="btn btn-outline" onClick={onOpenDashboard}>
+              <button type="button" className="touch-btn" onClick={onOpenDashboard}>
                 Watch on Dashboard Map
               </button>
             </div>
@@ -251,7 +383,7 @@ export function PhoneAppSim({ onOpenDashboard }: PhoneAppSimProps) {
               </div>
             )}
 
-            <h3 className="detail-section-title" style={{ marginTop: 12 }}>Phone Simulator Activity</h3>
+            <h3 className="detail-section-title" style={{ marginTop: 12 }}>Phone Transmission Log</h3>
             {statusLog.length === 0 ? (
               <p style={{ margin: 0, fontSize: 12, color: '#4a535e' }}>No phone events sent yet.</p>
             ) : (
