@@ -183,7 +183,8 @@ export function App() {
         closures,
         trafficFactor,
         weatherFactor,
-        routingServiceDown
+        routingServiceDown,
+        priority: 'high'
       }).then((route) => {
         inFlightUnitRouteKeysRef.current.delete(targetKey);
         const stateObj: ActiveUnitRouteState = {
@@ -428,7 +429,8 @@ export function App() {
         closures,
         trafficFactor,
         weatherFactor,
-        routingServiceDown
+        routingServiceDown,
+        priority: 'high'
       }).then((route) => {
         if (cancelled) return;
         nextUnits[uRec.unit.unitId] = route;
@@ -442,7 +444,7 @@ export function App() {
         inc.longitude,
         rec.hospital.hospital.latitude,
         rec.hospital.hospital.longitude,
-        { closures, trafficFactor, weatherFactor, routingServiceDown }
+        { closures, trafficFactor, weatherFactor, routingServiceDown, priority: 'high' }
       ).then((route) => {
         if (cancelled) return;
         setSelectedRecRoutes((prev) => ({ ...prev, hospital: route }));

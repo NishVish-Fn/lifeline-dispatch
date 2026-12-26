@@ -11,6 +11,7 @@ export interface RouteOptions {
   previousRoute?: RouteEstimate | null;
   /** Minimum ETA improvement (minutes) required to switch away from previous route (prevents flapping) */
   antiFlapMinGainMinutes?: number;
+  priority?: 'high' | 'normal';
 }
 
 const routeCache = new Map<string, { value: RouteEstimate; savedAt: number }>();
@@ -288,8 +289,32 @@ export async function fetchRoadRoute(
   return computeRouteSync(fromLat, fromLng, toLat, toLng, options);
 }
 
-// Serialized queue ensuring <= 1 external request per 1.1 s (strict OSRM public demo compliance)
-let queueTail: Promise<unknown> = Promise.resolve();
+// Priority queue ensuring <= 1 external request per 1.08 s (strict OSRM public demo compliance)
+// Active ambulance/police routes (`high`) jump ahead of background traffic corridor geometry (`normal`).
+interface QueuedTask {
+  priority: 'high' | 'normal';
+  run: () => Promise<void>;
+}
+const pendingTasks: QueuedTask[] = [];
+let drainingQueue = false;
+
+async function drainQueue(): Promise<void> {
+  if (drainingQueue) return;
+  drainingQueue = true;
+  try {
+    while (pendingTasks.length > 0) {
+      const highIdx = pendingTasks.findIndex((t) => t.priority === 'high');
+      const task = pendingTasks.splice(highIdx >= 0 ? highIdx : 0, 1)[0];
+      const waitMs = Math.max(0, 1080 - (Date.now() - lastExternalCallMs));
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      await task.run();
+    }
+  } finally {
+    drainingQueue = false;
+  }
+}
 
 export function fetchRoadRouteQueued(
   fromLat: number,
@@ -321,13 +346,18 @@ export function fetchRoadRouteQueued(
     return Promise.resolve({ ...cached.value, source: 'cached' });
   }
 
-  const job = queueTail.then(async () => {
-    const waitMs = Math.max(0, 1100 - (Date.now() - lastExternalCallMs));
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-    return fetchRoadRoute(fromLat, fromLng, toLat, toLng, options);
+  return new Promise<RouteEstimate>((resolve, reject) => {
+    pendingTasks.push({
+      priority: options.priority ?? 'normal',
+      run: async () => {
+        try {
+          const result = await fetchRoadRoute(fromLat, fromLng, toLat, toLng, options);
+          resolve(result);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    });
+    void drainQueue();
   });
-  queueTail = job.catch(() => undefined);
-  return job;
 }

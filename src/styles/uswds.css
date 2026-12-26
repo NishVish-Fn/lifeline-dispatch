@@ -563,9 +563,13 @@ textarea {
   background: #e1e6ec;
 }
 
-/* Keep CARTO Positron crisp and clean so Google-Maps-style traffic ribbons pop sharply */
+/* Mute OSM parks/colors into a clean Google-Maps-style neutral canvas while keeping traffic & icons crisp */
 .map-canvas .leaflet-tile-pane {
   filter: none;
+}
+
+.map-clean-tiles .leaflet-tile-pane {
+  filter: grayscale(0.74) contrast(0.9) brightness(1.06);
 }
 
 .map-style-switch {

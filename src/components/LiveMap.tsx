@@ -176,11 +176,10 @@ export function LiveMap({
   selectedRecommendation,
   nowMs
 }: LiveMapProps) {
-  const [baseStyle, setBaseStyle] = useState<'carto' | 'osm'>('carto');
+  const [baseStyle, setBaseStyle] = useState<'muted' | 'osm'>('muted');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const tileLayerRef = useRef<L.TileLayer | null>(null);
 
   const staticCorridorGroupRef = useRef<L.LayerGroup | null>(null);
   const overlayGroupRef = useRef<L.LayerGroup | null>(null);
@@ -232,7 +231,7 @@ export function LiveMap({
   useEffect(() => { trafficFactorRef.current = trafficFactor; }, [trafficFactor]);
   useEffect(() => { weatherFactorRef.current = weatherFactor; }, [weatherFactor]);
 
-  // 1. Initialize Leaflet map once
+  // 1. Initialize Leaflet map once with genuine OpenStreetMap tiles (zero API key / zero watermark)
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
@@ -243,15 +242,11 @@ export function LiveMap({
       preferCanvas: true
     });
 
-    tileLayerRef.current = L.tileLayer(
-      'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
-      {
-        maxZoom: 19,
-        subdomains: 'abcd',
-        attribution:
-          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-      }
-    ).addTo(map);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+    }).addTo(map);
 
     staticCorridorGroupRef.current = L.layerGroup().addTo(map);
     overlayGroupRef.current = L.layerGroup().addTo(map);
@@ -262,34 +257,10 @@ export function LiveMap({
     return () => {
       map.remove();
       mapRef.current = null;
-      tileLayerRef.current = null;
       unitMarkersRef.current.clear();
       ambientDotsRef.current = [];
     };
   }, []);
-
-  // 2. Switch base map cleanly between Clean Light (CARTO Positron) and OSM Standard
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-    if (tileLayerRef.current) {
-      map.removeLayer(tileLayerRef.current);
-    }
-    tileLayerRef.current =
-      baseStyle === 'carto'
-        ? L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
-            maxZoom: 19,
-            subdomains: 'abcd',
-            attribution:
-              '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-          }).addTo(map)
-        : L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            maxZoom: 19,
-            attribution:
-              '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-          }).addTo(map);
-    tileLayerRef.current.bringToBack();
-  }, [baseStyle]);
 
   // 3. Draw Google-Maps-style Traffic Ribbons + setup ambient traffic dots
   useEffect(() => {
@@ -724,23 +695,23 @@ export function LiveMap({
     <div style={{ position: 'relative', flex: 1, display: 'flex', minHeight: 0 }}>
       <div
         ref={containerRef}
-        className="map-canvas"
+        className={`map-canvas ${baseStyle === 'muted' ? 'map-clean-tiles' : ''}`}
         aria-label="Bengaluru live dispatch and traffic simulation map"
       />
       <div className="map-style-switch">
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'carto' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('carto')}
+          className={`btn btn-sm ${baseStyle === 'muted' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('muted')}
         >
-          Clean map
+          Clean muted
         </button>
         <button
           type="button"
           className={`btn btn-sm ${baseStyle === 'osm' ? 'btn-primary' : 'btn-outline'}`}
           onClick={() => setBaseStyle('osm')}
         >
-          OSM
+          OSM raw
         </button>
       </div>
     </div>
