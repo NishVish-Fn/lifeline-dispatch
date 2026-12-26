@@ -319,8 +319,18 @@ export function App() {
     });
   }, [incidents, dispatchStates, units.map((u) => `${u.unitId}:${u.status}:${u.activeIncidentId}`).join(','), hospitals, auditLog.length]);
 
-  // Load real street geometry for the 4 simulated Bengaluru traffic corridors (fetched once, cached)
+  // Load real street geometry for the simulated Bengaluru traffic corridors (fetched once, cached)
+  // Seed approximate straight corridors immediately so the layer is visibly responsive even before OSRM finishes
   useEffect(() => {
+    setTrafficCorridors((prev) =>
+      prev.length > 0
+        ? prev
+        : BENGALURU_TRAFFIC_CORRIDORS.map((def) => ({
+            def,
+            coordinates: [def.start, def.end],
+            source: 'straight-line-fallback' as const
+          }))
+    );
     let mounted = true;
     for (const def of BENGALURU_TRAFFIC_CORRIDORS) {
       void fetchRoadRouteQueued(def.start[0], def.start[1], def.end[0], def.end[1], {
@@ -379,7 +389,10 @@ export function App() {
       if (inFlightUnitRouteKeysRef.current.has(targetKey)) continue;
       inFlightUnitRouteKeysRef.current.add(targetKey);
 
-      const prevRoute = activeUnitRoutesRef.current[u.unitId]?.route ?? null;
+      // Only pass previousRoute for anti-flap when continuing the SAME leg (not switching scene -> hospital!)
+      const existingActive = activeUnitRoutesRef.current[u.unitId];
+      const sameLeg = existingActive?.targetKey.startsWith(`${u.unitId}|${u.status}|${u.activeIncidentId}|`);
+      const prevRoute = sameLeg ? existingActive.route : null;
       const originLabel = unitOrigins[u.unitId]?.label ?? `${u.label} (${u.homeZone})`;
       const toLabel =
         u.status === 'transporting'
@@ -397,12 +410,30 @@ export function App() {
         toLabel
       }).then((route) => {
         inFlightUnitRouteKeysRef.current.delete(targetKey);
+        // Compute initial heading along the first segment of the new route so icons never snap north
+        const initHeading =
+          route.coordinates.length >= 2
+            ? Math.atan2(
+                route.coordinates[1][1] - route.coordinates[0][1],
+                route.coordinates[1][0] - route.coordinates[0][0]
+              ) * (180 / Math.PI)
+            : 0;
+        const normalizedHeading = ((90 - initHeading) + 360) % 360;
+        const latestUnit = unitsRef.current.find((x) => x.unitId === u.unitId);
+        // Discard stale route response if the unit already changed status or incident
+        if (
+          !latestUnit ||
+          latestUnit.activeIncidentId !== u.activeIncidentId ||
+          latestUnit.status !== u.status
+        ) {
+          return;
+        }
         const stateObj: ActiveUnitRouteState = {
           targetKey,
           route,
-          progressKm: 0,
+          progressKm: sameLeg ? Math.min(existingActive.progressKm, route.distanceKm * 0.95) : 0,
           segmentIndex: 0,
-          headingDeg: 0,
+          headingDeg: normalizedHeading,
           speedKmh: 8,
           slowedForTurn: false,
           trafficStatus: 'free'
@@ -420,6 +451,7 @@ export function App() {
     const dtSec = 0.35 * simSpeed;
     const freeEmergencySpeedKmh = 38 / (trafficFactor * weatherFactor);
     const nextRouteUpdates: Record<string, ActiveUnitRouteState> = {};
+    const routesToClear: string[] = [];
 
     setUnits((prevUnits) =>
       prevUnits.map((u) => {
@@ -432,8 +464,13 @@ export function App() {
         if (u.status === 'assigned' || u.status === 'en_route') {
           if (!targetInc || targetInc.latitude === null || targetInc.longitude === null) return u;
           const active = activeUnitRoutesRef.current[u.unitId];
-          if (!active || active.route.coordinates.length < 2) {
-            return { ...u, status: 'en_route' };
+          const routeMatchesLeg =
+            active &&
+            active.targetKey.startsWith(`${u.unitId}|`) &&
+            active.targetKey.includes(`|${u.activeIncidentId}|`) &&
+            !active.targetKey.startsWith(`${u.unitId}|transporting|`);
+          if (!active || !routeMatchesLeg || active.route.coordinates.length < 2) {
+            return u.status === 'assigned' ? { ...u, status: 'en_route' } : u;
           }
           const segT = spatialTrafficAtCoord(u.latitude, u.longitude, trafficFactor, weatherFactor);
           const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
@@ -446,6 +483,8 @@ export function App() {
           );
           if (moved.arrived) {
             onSceneTicksRef.current[u.unitId] = 0;
+            routesToClear.push(u.unitId);
+            delete activeUnitRoutesRef.current[u.unitId];
             eventsToLog.push({
               action: 'UNIT_ON_SCENE',
               incidentId: u.activeIncidentId,
@@ -474,6 +513,9 @@ export function App() {
           const isAmb = u.type === 'AMBULANCE_ALS' || u.type === 'AMBULANCE_BLS';
           // ~20 s real-time on-scene patient stabilization before transport
           if (isAmb && ticks >= 55 && targetHosp) {
+            // CRITICAL: Clear the old en_route path so transporting never immediately triggers arrived!
+            routesToClear.push(u.unitId);
+            delete activeUnitRoutesRef.current[u.unitId];
             eventsToLog.push({
               action: 'UNIT_TRANSPORTING',
               incidentId: u.activeIncidentId,
@@ -483,6 +525,8 @@ export function App() {
             return { ...u, status: 'transporting', locationUpdatedAt: tickNow };
           }
           if (!isAmb && ticks >= 80) {
+            routesToClear.push(u.unitId);
+            delete activeUnitRoutesRef.current[u.unitId];
             eventsToLog.push({
               action: 'UNIT_CLEARED',
               incidentId: u.activeIncidentId,
@@ -496,7 +540,10 @@ export function App() {
 
         if (u.status === 'transporting' && targetHosp) {
           const active = activeUnitRoutesRef.current[u.unitId];
-          if (!active || active.route.coordinates.length < 2) return u;
+          // Guard: only advance once the fresh hospital transport route has loaded
+          const isTransportRoute =
+            active && active.targetKey.startsWith(`${u.unitId}|transporting|${u.activeIncidentId}|`);
+          if (!active || !isTransportRoute || active.route.coordinates.length < 2) return u;
           const segT = spatialTrafficAtCoord(u.latitude, u.longitude, trafficFactor, weatherFactor);
           const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
           const moved = moveAlongPolyline(
@@ -508,6 +555,8 @@ export function App() {
           );
           if (moved.arrived) {
             delete onSceneTicksRef.current[u.unitId];
+            routesToClear.push(u.unitId);
+            delete activeUnitRoutesRef.current[u.unitId];
             eventsToLog.push({
               action: 'PATIENT_HANDED_OVER',
               incidentId: u.activeIncidentId,
@@ -534,8 +583,14 @@ export function App() {
       })
     );
 
-    if (Object.keys(nextRouteUpdates).length > 0) {
-      setActiveUnitRoutes((prev) => ({ ...prev, ...nextRouteUpdates }));
+    if (routesToClear.length > 0 || Object.keys(nextRouteUpdates).length > 0) {
+      setActiveUnitRoutes((prev) => {
+        const next = { ...prev, ...nextRouteUpdates };
+        for (const uid of routesToClear) {
+          if (!nextRouteUpdates[uid]) delete next[uid];
+        }
+        return next;
+      });
     }
 
     if (eventsToLog.length > 0) {
@@ -610,10 +665,24 @@ export function App() {
     return map;
   }, [incidents, triageById]);
 
+  // Stable signature for the selected incident's recommendation routes so polling/unrelated edits don't spam OSRM
+  const selectedRecKey = useMemo(() => {
+    const inc = incidents.find((i) => i.incidentId === selectedIncidentId);
+    if (!inc || inc.latitude === null || inc.longitude === null) return '';
+    const triage = triageById[inc.incidentId];
+    const closureSig = closures.filter((c) => c.active).map((c) => c.id).sort().join(',');
+    const hospSig = hospitals.map((h) => `${h.hospitalId}:${h.accepting}:${h.emergencyBeds - h.reservedEmergencyBeds}`).join(',');
+    return `${inc.incidentId}|${inc.latitude.toFixed(4)},${inc.longitude.toFixed(4)}|${triage?.level ?? ''}|${trafficFactor}|${weatherFactor}|${routingServiceDown}|${closureSig}|${hospSig}`;
+  }, [selectedIncidentId, incidents, triageById, closures, hospitals, trafficFactor, weatherFactor, routingServiceDown]);
+
   // Fetch REAL road routes for the selected incident's recommended unit(s) and hospital
   useEffect(() => {
     let cancelled = false;
-    const inc = incidents.find((i) => i.incidentId === selectedIncidentId);
+    if (!selectedRecKey) {
+      setSelectedRecRoutes({ units: {}, hospital: null });
+      return;
+    }
+    const inc = incidentsRef.current.find((i) => i.incidentId === selectedIncidentId);
     if (!inc || inc.latitude === null || inc.longitude === null) {
       setSelectedRecRoutes({ units: {}, hospital: null });
       return;
@@ -624,25 +693,23 @@ export function App() {
       inc,
       triage,
       unitsRef.current,
-      hospitals,
-      incidents,
-      closures,
+      hospitalsRef.current,
+      incidentsRef.current,
+      closuresRef.current,
       Date.now(),
       trafficFactor,
       weatherFactor
     );
 
-    const nextUnits: Record<string, RouteEstimate> = {};
     for (const uRec of rec.units) {
       void fetchRoadRouteQueued(uRec.unit.latitude, uRec.unit.longitude, inc.latitude, inc.longitude, {
-        closures,
+        closures: closuresRef.current,
         trafficFactor,
         weatherFactor,
         routingServiceDown,
         priority: 'high'
       }).then((route) => {
         if (cancelled) return;
-        nextUnits[uRec.unit.unitId] = route;
         setSelectedRecRoutes((prev) => ({ ...prev, units: { ...prev.units, [uRec.unit.unitId]: route } }));
       });
     }
@@ -653,7 +720,7 @@ export function App() {
         inc.longitude,
         rec.hospital.hospital.latitude,
         rec.hospital.hospital.longitude,
-        { closures, trafficFactor, weatherFactor, routingServiceDown, priority: 'high' }
+        { closures: closuresRef.current, trafficFactor, weatherFactor, routingServiceDown, priority: 'high' }
       ).then((route) => {
         if (cancelled) return;
         setSelectedRecRoutes((prev) => ({ ...prev, hospital: route }));
@@ -665,7 +732,8 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedIncidentId, incidents, triageById, hospitals, closures, trafficFactor, weatherFactor, routingServiceDown]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRecKey]);
 
   const appendAudit = (
     action: string,
@@ -764,7 +832,7 @@ export function App() {
       const next = { ...prev };
       for (const uid of unitIds) {
         const u = unitsRef.current.find((x) => x.unitId === uid);
-        if (u && !next[uid]) {
+        if (u) {
           next[uid] = { lat: u.latitude, lng: u.longitude, label: `${u.label} (${u.homeZone})` };
         }
       }
@@ -821,6 +889,18 @@ export function App() {
     if (!res.ok) {
       setToast(res.reason);
       return;
+    }
+    const releasedIds = ds.assignedUnitIds;
+    if (releasedIds.length > 0) {
+      for (const uid of releasedIds) {
+        delete activeUnitRoutesRef.current[uid];
+        delete onSceneTicksRef.current[uid];
+      }
+      setActiveUnitRoutes((prev) => {
+        const next = { ...prev };
+        for (const uid of releasedIds) delete next[uid];
+        return next;
+      });
     }
     setUnits(res.next.units);
     setHospitals(res.next.hospitals);
@@ -1313,7 +1393,7 @@ export function App() {
                 checked={autoDispatchDemo}
                 onChange={(e) => handleToggleAutoDispatch(e.target.checked)}
               />
-              <span>ML Auto-dispatch: {autoDispatchDemo ? 'ON' : 'OFF'}</span>
+              <span>ML Auto: {autoDispatchDemo ? 'ON' : 'OFF'}</span>
             </label>
           )}
           {sessionUser ? (

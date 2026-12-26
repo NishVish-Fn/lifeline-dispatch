@@ -455,8 +455,10 @@ export function DashboardScreen({
                 {showRoutesDrawer ? `Hide active routes (${activeTrips.length})` : `Active routes (${activeTrips.length})`}
               </button>
             )}
-            <span className="tabular" style={{ color: '#4a535e', fontSize: 11.5 }}>
-              OSRM road telemetry (simulated)
+            <span className="tabular" style={{ color: '#64748b', fontSize: 11 }}>
+              {trafficCorridors.some((c) => c.source !== 'straight-line-fallback')
+                ? 'OSRM road geometry active (simulated)'
+                : 'Loading road geometry (approximate shown)'}
             </span>
           </div>
         </div>
@@ -582,17 +584,35 @@ export function DashboardScreen({
             ) : (
               selectedRecommendation.units.map((uRec) => {
                 const fetched = selectedRecRoutes.units[uRec.unit.unitId];
-                const activeR = activeUnitRoutes[uRec.unit.unitId]?.route;
-                const displayRoute = activeR ?? fetched ?? uRec.route;
+                const rawActive = activeUnitRoutes[uRec.unit.unitId];
+                const activeMatches =
+                  rawActive &&
+                  uRec.unit.activeIncidentId === selectedIncident.incidentId &&
+                  rawActive.targetKey.includes(`|${selectedIncident.incidentId}|`)
+                    ? rawActive.route
+                    : undefined;
+                const displayRoute = activeMatches ?? fetched ?? uRec.route;
                 const originLabel = unitOrigins[uRec.unit.unitId]?.label ?? uRec.unit.homeZone;
+                const srcTag =
+                  displayRoute.source === 'osrm' || displayRoute.source === 'ors'
+                    ? 'OSRM'
+                    : displayRoute.source === 'cached'
+                      ? 'Cached'
+                      : 'Est.';
                 return (
                   <div key={uRec.unit.unitId} className="rec-item">
                     <div className="rec-item-head">
                       <span className="rec-unit-name">{uRec.unit.callSign}</span>
-                      <span className="badge badge-navy tabular">ETA {displayRoute.etaMinutes.toFixed(1)} min</span>
+                      <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                        <span className={`badge ${srcTag === 'Est.' ? 'badge-amber' : 'badge-neutral'}`}>{srcTag}</span>
+                        <span className="badge badge-navy tabular">ETA {displayRoute.etaMinutes.toFixed(1)} min</span>
+                      </div>
                     </div>
                     <div className="rec-role">
-                      {originLabel} ({displayRoute.distanceKm.toFixed(1)} km) · {uRec.reasons[0] ?? 'Best match'}
+                      {originLabel} ({displayRoute.distanceKm.toFixed(1)} km) ·{' '}
+                      {srcTag === 'Est.'
+                        ? (uRec.reasons[0] ?? 'Best match')
+                        : `Road route via ${srcTag} · traffic-weighted`}
                     </div>
                   </div>
                 );
@@ -608,10 +628,15 @@ export function DashboardScreen({
                     selectedRecommendation.hospital.hospital.reservedEmergencyBeds
                 );
                 return (
-                  <div className="rec-item" style={{ marginBottom: 0, borderLeftColor: '#188038' }}>
+                  <div className="rec-item" style={{ marginBottom: 0, borderLeftColor: '#059669' }}>
                     <div className="rec-item-head">
                       <span className="rec-unit-name">{selectedRecommendation.hospital.hospital.shortName}</span>
-                      <span className="badge badge-green tabular">ETA {hospRoute.etaMinutes.toFixed(1)} min</span>
+                      <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                        <span className={`badge ${hospRoute.source === 'straight-line-fallback' ? 'badge-amber' : 'badge-neutral'}`}>
+                          {hospRoute.source === 'straight-line-fallback' ? 'Est.' : hospRoute.source === 'cached' ? 'Cached' : 'OSRM'}
+                        </span>
+                        <span className="badge badge-green tabular">ETA {hospRoute.etaMinutes.toFixed(1)} min</span>
+                      </div>
                     </div>
                     <div className="rec-role">
                       Level {selectedRecommendation.hospital.hospital.traumaLevel} · {freeBeds} ED beds free
