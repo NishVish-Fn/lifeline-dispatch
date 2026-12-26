@@ -321,22 +321,23 @@ describe('Extreme cases, routing stability, junction conflicts & benchmark', () 
     expect(resolveJunctionConflict('A', 'D1', 2, 'B', 'D1', 6).proceedFirst).toBe('A');
   });
 
-  it('moves units smoothly along road polylines and slows for sharp turns', () => {
-    // 90-degree turn: north then east
+  it('moves units smoothly along road polylines with realistic acceleration and sharp-turn braking', () => {
+    // 90-degree turn: north (~20 m segment) then east
     const LShape: Array<[number, number]> = [
       [12.97, 77.64],
-      [12.972, 77.64],
-      [12.972, 77.642]
+      [12.9702, 77.64],
+      [12.9702, 77.642]
     ];
-    const step = moveAlongPolyline(LShape, 0, 0.1);
+    const step = moveAlongPolyline(LShape, 0, 10, 38, 1);
     expect(step.arrived).toBe(false);
     expect(step.slowedForTurn).toBe(true);
+    expect(step.speedKmh).toBeLessThanOrEqual(16);
     expect(step.lat).toBeGreaterThan(12.97);
     expect(step.lng).toBeCloseTo(77.64, 5);
-    const done = moveAlongPolyline(LShape, 0.4, 0.2);
+    const done = moveAlongPolyline(LShape, 0.3, 25, 38, 5);
     expect(done.arrived).toBe(true);
-    expect(done.lat).toBeCloseTo(12.972, 5);
-    expect(done.lng).toBeCloseTo(77.642, 5);
+    expect(done.lat).toBeCloseTo(12.9702, 4);
+    expect(done.lng).toBeCloseTo(77.642, 4);
   });
 
   it('detects duplicate reports and validates clinical worsening recalculation', () => {

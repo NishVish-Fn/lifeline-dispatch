@@ -108,19 +108,22 @@ export function bearingDegrees(lat1: number, lng1: number, lat2: number, lng2: n
 }
 
 /**
- * Moves a unit smoothly along a real road polyline by `stepKm`, computing exact interpolated
- * position, heading bearing, remaining coordinates, and whether the unit slowed for a sharp turn.
+ * Moves a unit smoothly along a real road polyline with realistic vehicle kinematics:
+ * smooth acceleration/braking toward target speed (affected by traffic & upcoming corners).
  */
 export function moveAlongPolyline(
   coords: Array<[number, number]>,
   currentDistKm: number,
-  baseStepKm: number
+  currentSpeedKmh: number,
+  targetTrafficSpeedKmh: number,
+  dtSec: number
 ): {
   lat: number;
   lng: number;
   headingDeg: number;
   distanceKm: number;
   totalKm: number;
+  speedKmh: number;
   arrived: boolean;
   segmentIndex: number;
   slowedForTurn: boolean;
@@ -132,6 +135,7 @@ export function moveAlongPolyline(
       headingDeg: 0,
       distanceKm: 0,
       totalKm: 0,
+      speedKmh: 0,
       arrived: true,
       segmentIndex: 0,
       slowedForTurn: false
@@ -144,6 +148,7 @@ export function moveAlongPolyline(
       headingDeg: 0,
       distanceKm: 0,
       totalKm: 0,
+      speedKmh: 0,
       arrived: true,
       segmentIndex: 0,
       slowedForTurn: false
@@ -153,7 +158,6 @@ export function moveAlongPolyline(
   const cum = computePolylineDistancesKm(coords);
   const totalKm = cum[cum.length - 1];
 
-  // Slow down slightly at sharp turns / intersections to mimic real traffic flow
   let curSeg = 0;
   for (let i = 0; i < cum.length - 1; i++) {
     if (currentDistKm >= cum[i] && currentDistKm <= cum[i + 1]) {
@@ -161,8 +165,11 @@ export function moveAlongPolyline(
       break;
     }
   }
+
+  // Look ahead for sharp turns within the next vertex
   let slowedForTurn = false;
   if (curSeg + 2 < coords.length) {
+    const distToCornerKm = cum[curSeg + 1] - currentDistKm;
     const b1 = bearingDegrees(coords[curSeg][0], coords[curSeg][1], coords[curSeg + 1][0], coords[curSeg + 1][1]);
     const b2 = bearingDegrees(
       coords[curSeg + 1][0],
@@ -171,11 +178,31 @@ export function moveAlongPolyline(
       coords[curSeg + 2][1]
     );
     const diff = Math.abs(((b2 - b1 + 540) % 360) - 180);
-    if (diff > 28) slowedForTurn = true;
+    if (diff > 28 && distToCornerKm < 0.06) {
+      slowedForTurn = true;
+    }
   }
 
-  const effectiveStep = slowedForTurn ? baseStepKm * 0.55 : baseStepKm;
-  const nextDist = Math.min(totalKm, currentDistKm + effectiveStep);
+  // Slow down smoothly as approaching the final 50 m of arrival
+  const remainingKm = Math.max(0, totalKm - currentDistKm);
+  let desiredSpeedKmh = targetTrafficSpeedKmh;
+  if (slowedForTurn) {
+    desiredSpeedKmh = Math.min(desiredSpeedKmh, 16);
+  }
+  if (remainingKm < 0.05) {
+    desiredSpeedKmh = Math.min(desiredSpeedKmh, Math.max(6, remainingKm * 280));
+  }
+
+  // Realistic acceleration (8 km/h per s) and braking (14 km/h per s)
+  let nextSpeedKmh = currentSpeedKmh;
+  if (nextSpeedKmh < desiredSpeedKmh) {
+    nextSpeedKmh = Math.min(desiredSpeedKmh, nextSpeedKmh + 8 * dtSec);
+  } else if (nextSpeedKmh > desiredSpeedKmh) {
+    nextSpeedKmh = Math.max(desiredSpeedKmh, nextSpeedKmh - 14 * dtSec);
+  }
+
+  const stepKm = (nextSpeedKmh / 3600) * dtSec;
+  const nextDist = Math.min(totalKm, currentDistKm + stepKm);
   const arrived = nextDist >= totalKm - 0.002;
 
   let segIdx = coords.length - 2;
@@ -202,6 +229,7 @@ export function moveAlongPolyline(
     headingDeg,
     distanceKm: nextDist,
     totalKm,
+    speedKmh: Number(nextSpeedKmh.toFixed(1)),
     arrived,
     segmentIndex: segIdx,
     slowedForTurn

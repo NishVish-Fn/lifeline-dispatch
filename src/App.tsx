@@ -75,6 +75,7 @@ export function App() {
 
   const [trafficFactor, setTrafficFactor] = useState(1.0);
   const [weatherFactor, setWeatherFactor] = useState(1.0);
+  const [simSpeed, setSimSpeed] = useState(1);
   const [routingServiceDown, setRoutingServiceDown] = useState(false);
   const [offlineBanner, setOfflineBanner] = useState<string | null>(null);
   const [simRunning, setSimRunning] = useState(true);
@@ -193,6 +194,7 @@ export function App() {
           progressKm: 0,
           segmentIndex: 0,
           headingDeg: 0,
+          speedKmh: 8,
           slowedForTurn: false,
           trafficStatus: 'free'
         };
@@ -202,11 +204,12 @@ export function App() {
     }
   }, [activeRouteSignature, closures, routingServiceDown, trafficFactor, weatherFactor]);
 
-  // Moving-unit simulation tick: follows real road polyline vertices smoothly (with turn + traffic congestion slowdown)
+  // Moving-unit simulation tick: real-world Bengaluru emergency kinematics (~38 km/h clear, ~12 km/h jam)
   const stepMovement = () => {
     const tickNow = Date.now();
     const eventsToLog: Array<{ action: string; incidentId: string | null; reason: string; unitId: string }> = [];
-    const baseStepKm = Math.max(0.015, 0.042 / (trafficFactor * weatherFactor));
+    const dtSec = 0.35 * simSpeed;
+    const freeEmergencySpeedKmh = 38 / (trafficFactor * weatherFactor);
     const nextRouteUpdates: Record<string, ActiveUnitRouteState> = {};
 
     setUnits((prevUnits) =>
@@ -230,10 +233,13 @@ export function App() {
             trafficFactor,
             weatherFactor
           );
+          const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
           const moved = moveAlongPolyline(
             active.route.coordinates,
             active.progressKm,
-            baseStepKm * segT.speedFactor
+            active.speedKmh,
+            targetSpeedKmh,
+            dtSec
           );
           if (moved.arrived) {
             onSceneTicksRef.current[u.unitId] = 0;
@@ -250,6 +256,7 @@ export function App() {
             progressKm: moved.distanceKm,
             segmentIndex: moved.segmentIndex,
             headingDeg: moved.headingDeg,
+            speedKmh: moved.speedKmh,
             slowedForTurn: moved.slowedForTurn,
             trafficStatus: segT.level
           };
@@ -259,10 +266,11 @@ export function App() {
         }
 
         if (u.status === 'on_scene') {
-          const ticks = (onSceneTicksRef.current[u.unitId] ?? 0) + 1;
+          const ticks = (onSceneTicksRef.current[u.unitId] ?? 0) + simSpeed;
           onSceneTicksRef.current[u.unitId] = ticks;
           const isAmb = u.type === 'AMBULANCE_ALS' || u.type === 'AMBULANCE_BLS';
-          if (isAmb && ticks >= 8 && targetHosp) {
+          // ~20 s real-time on-scene patient stabilization before transport
+          if (isAmb && ticks >= 55 && targetHosp) {
             eventsToLog.push({
               action: 'UNIT_TRANSPORTING',
               incidentId: u.activeIncidentId,
@@ -271,7 +279,7 @@ export function App() {
             });
             return { ...u, status: 'transporting', locationUpdatedAt: tickNow };
           }
-          if (!isAmb && ticks >= 14) {
+          if (!isAmb && ticks >= 80) {
             eventsToLog.push({
               action: 'UNIT_CLEARED',
               incidentId: u.activeIncidentId,
@@ -293,10 +301,13 @@ export function App() {
             trafficFactor,
             weatherFactor
           );
+          const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
           const moved = moveAlongPolyline(
             active.route.coordinates,
             active.progressKm,
-            baseStepKm * segT.speedFactor
+            active.speedKmh,
+            targetSpeedKmh,
+            dtSec
           );
           if (moved.arrived) {
             delete onSceneTicksRef.current[u.unitId];
@@ -313,6 +324,7 @@ export function App() {
             progressKm: moved.distanceKm,
             segmentIndex: moved.segmentIndex,
             headingDeg: moved.headingDeg,
+            speedKmh: moved.speedKmh,
             slowedForTurn: moved.slowedForTurn,
             trafficStatus: segT.level
           };
@@ -351,7 +363,7 @@ export function App() {
     if (!simRunning) return;
     const t = window.setInterval(stepMovement, 350);
     return () => window.clearInterval(t);
-  }, [simRunning, trafficFactor, weatherFactor]);
+  }, [simRunning, trafficFactor, weatherFactor, simSpeed]);
 
   // Evaluate 60 s pre-arrival timeouts automatically
   useEffect(() => {
@@ -1030,6 +1042,8 @@ export function App() {
           onChangeTraffic={setTrafficFactor}
           weatherFactor={weatherFactor}
           onChangeWeather={setWeatherFactor}
+          simSpeed={simSpeed}
+          onChangeSimSpeed={setSimSpeed}
           simRunning={simRunning}
           onToggleSim={() => setSimRunning((v) => !v)}
           onStepSim={stepMovement}

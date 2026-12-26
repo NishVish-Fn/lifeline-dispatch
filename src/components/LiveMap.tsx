@@ -26,6 +26,7 @@ export interface ActiveUnitRouteState {
   progressKm: number;
   segmentIndex: number;
   headingDeg: number;
+  speedKmh: number;
   slowedForTurn: boolean;
   trafficStatus: TrafficLevel;
 }
@@ -52,13 +53,14 @@ interface LiveMapProps {
   showTrafficLayer: boolean;
   trafficFactor: number;
   weatherFactor: number;
+  simSpeed: number;
   hospitals: Hospital[];
   closures: RoadClosure[];
   selectedRecommendation: DispatchRecommendation | null;
   nowMs: number;
 }
 
-const BENGALURU_CENTER: [number, number] = [12.956, 77.628];
+const BENGALURU_CENTER: [number, number] = [12.954, 77.629];
 
 function shortestAngleDelta(fromDeg: number, toDeg: number): number {
   return ((toDeg - fromDeg + 540) % 360) - 180;
@@ -171,6 +173,7 @@ export function LiveMap({
   showTrafficLayer,
   trafficFactor,
   weatherFactor,
+  simSpeed,
   hospitals,
   closures,
   selectedRecommendation,
@@ -212,7 +215,7 @@ export function LiveMap({
       corridorIdx: number;
       distKm: number;
       direction: 1 | -1;
-      baseOffsetRatio: number;
+      speedVariation: number;
     }>
   >([]);
   const corridorGeomRef = useRef<
@@ -226,10 +229,12 @@ export function LiveMap({
   const showTrafficRef = useRef(showTrafficLayer);
   const trafficFactorRef = useRef(trafficFactor);
   const weatherFactorRef = useRef(weatherFactor);
+  const simSpeedRef = useRef(simSpeed);
 
   useEffect(() => { showTrafficRef.current = showTrafficLayer; }, [showTrafficLayer]);
   useEffect(() => { trafficFactorRef.current = trafficFactor; }, [trafficFactor]);
   useEffect(() => { weatherFactorRef.current = weatherFactor; }, [weatherFactor]);
+  useEffect(() => { simSpeedRef.current = simSpeed; }, [simSpeed]);
 
   // 1. Initialize Leaflet map once with genuine OpenStreetMap tiles (zero API key / zero watermark)
   useEffect(() => {
@@ -237,7 +242,7 @@ export function LiveMap({
 
     const map = L.map(containerRef.current, {
       center: BENGALURU_CENTER,
-      zoom: 13,
+      zoom: 14,
       zoomControl: true,
       preferCanvas: true
     });
@@ -332,7 +337,7 @@ export function LiveMap({
           corridorIdx: geomIdx,
           distKm: startDist,
           direction: d % 2 === 0 ? 1 : -1,
-          baseOffsetRatio: d / dotCount
+          speedVariation: 0.85 + ((d * 7) % 5) * 0.06
         });
       }
     });
@@ -367,7 +372,7 @@ export function LiveMap({
         }
       }
 
-      // Smoothly animate ambient traffic dots along real OSRM road corridors at realistic speed
+      // Smoothly animate ambient traffic dots along real OSRM road corridors at realistic 1x real-world speeds
       if (showTrafficRef.current && ambientDotsRef.current.length > 0) {
         for (const dot of ambientDotsRef.current) {
           const geom = corridorGeomRef.current[dot.corridorIdx];
@@ -377,8 +382,10 @@ export function LiveMap({
             trafficFactorRef.current,
             weatherFactorRef.current
           );
-          // Scaled demo speed: green flows fast, amber slow, red/maroon creeps!
-          const kmPerSec = ((geom.def.freeSpeedKmh * st.speedFactor) / 3600) * 14;
+          // True 1x real-world km/sec (42 km/h clear -> 11.7 m/s; heavy jam -> 3–5 m/s), scaled only by user simSpeed
+          const kmPerSec =
+            ((geom.def.freeSpeedKmh * st.speedFactor * dot.speedVariation) / 3600) *
+            simSpeedRef.current;
           dot.distKm += dot.direction * kmPerSec * dtSec;
           const p = samplePolylineAtDist(geom.coords, geom.cum, dot.distKm);
           dot.marker.setLatLng([p.lat, p.lng]);
@@ -457,7 +464,7 @@ export function LiveMap({
         existing.marker.setTooltipContent(
           `${u.callSign} · ${u.status}${
             active
-              ? ` · ${active.progressKm.toFixed(2)}/${active.route.distanceKm.toFixed(2)} km · Traffic: ${active.trafficStatus}`
+              ? ` · ${active.speedKmh.toFixed(0)} km/h · ${active.progressKm.toFixed(2)}/${active.route.distanceKm.toFixed(2)} km · Traffic: ${active.trafficStatus}`
               : ''
           } · GPS ${ageSec} s`
         );

@@ -39,6 +39,8 @@ interface DashboardScreenProps {
   onChangeTraffic: (val: number) => void;
   weatherFactor: number;
   onChangeWeather: (val: number) => void;
+  simSpeed: number;
+  onChangeSimSpeed: (val: number) => void;
   simRunning: boolean;
   onToggleSim: () => void;
   onStepSim: () => void;
@@ -69,6 +71,8 @@ export function DashboardScreen({
   onChangeTraffic,
   weatherFactor,
   onChangeWeather,
+  simSpeed,
+  onChangeSimSpeed,
   simRunning,
   onToggleSim,
   onStepSim,
@@ -331,6 +335,19 @@ export function DashboardScreen({
                 <option value={1.25}>Heavy rain (1.25x)</option>
               </select>
             </label>
+            <label>
+              Pace:{' '}
+              <select
+                className="select-inline"
+                value={simSpeed}
+                onChange={(e) => onChangeSimSpeed(Number(e.target.value))}
+                aria-label="Simulation time speed"
+              >
+                <option value={1}>1x Real-time</option>
+                <option value={2}>2x Fast</option>
+                <option value={5}>5x Demo</option>
+              </select>
+            </label>
           </div>
           <div className="map-toolbar-group">
             <button
@@ -380,6 +397,7 @@ export function DashboardScreen({
           showTrafficLayer={showTrafficLayer}
           trafficFactor={trafficFactor}
           weatherFactor={weatherFactor}
+          simSpeed={simSpeed}
           hospitals={hospitals}
           closures={closures}
           selectedRecommendation={selectedRecommendation}
