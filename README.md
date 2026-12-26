@@ -34,6 +34,16 @@ Simulated emergency dispatch and routing web control room built on a free-tier s
 npm install
 npm test
 npm run build
-npm run dev
+npm run dev          # Starts Vite control room + /health & /notify relay on 0.0.0.0:5173
 npm run seed:incidents
 ```
+
+## Debugging with Phone / Android APK
+- Companion Android source repository: https://github.com/NishVish-Fn/lifeline-android
+- Built-in phone simulator in browser: open `http://localhost:5173/?mode=phone`
+- Over USB with Android Studio / `adb`:
+  ```bash
+  adb reverse tcp:5173 tcp:5173
+  ```
+  Then point the Android app (`http://127.0.0.1:5173` for USB, or `http://<PC_LAN_IP>:5173` for Wi-Fi) at the running Vite dev server.
+- Zero-account local endpoints in `vite.config.ts` and `cloudflare/worker.ts`: `GET /health`, `POST /notify`, `GET /api/incidents`.
