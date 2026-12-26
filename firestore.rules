@@ -35,45 +35,53 @@ service cloud.firestore {
     // Users profile & role registry
     match /users/{uid} {
       allow read: if isSignedIn() && (request.auth.uid == uid || isDispatcher());
-      // Users cannot self-elevate to dispatcher, responder, or hospital roles.
+      // Citizens create 'user' profiles; cannot self-elevate to dispatcher, responder, or hospital roles.
       allow create: if isSignedIn()
         && request.auth.uid == uid
-        && request.resource.data.role == 'user';
+        && (!request.resource.data.keys().hasAny(['role']) || request.resource.data.role == 'user');
       allow update: if isSignedIn()
         && request.auth.uid == uid
-        && request.resource.data.role == resource.data.role;
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']));
       allow delete: if false;
     }
 
-    // App-owned incidents collection: dispatchers/responders/hospitals NEVER overwrite app fields.
+    // App-owned emergency contacts subcollection/collection (syncContactToFirestore in APK)
+    match /users/{uid}/contacts/{contactId} {
+      allow read, write: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // App-owned incidents collection: compatible with BOTH canonical fields and com.lifeline.poc APK fields.
+    // Dispatchers, responders, and hospitals NEVER overwrite app fields.
     match /incidents/{incidentId} {
       allow read: if isDispatcher()
         || (isSignedIn() && resource.data.userId == request.auth.uid)
         || (isResponder() && exists(/databases/$(database)/documents/dispatches/$(incidentId))
             && get(/databases/$(database)/documents/dispatches/$(incidentId)).data.assignedUnitIds.hasAny([myUnitId()]));
 
-      // Citizens can create only their own authenticated incident with valid basic fields.
       allow create: if isSignedIn()
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.incidentId == incidentId
         && request.resource.data.keys().hasAll([
-          'incidentId', 'userId', 'displayName', 'eventTimestamp',
-          'escalationTimestamp', 'latitude', 'longitude',
-          'locationAccuracyMeters', 'locationTimestamp',
-          'priority', 'score', 'userResponse', 'deliveryStatus', 'state'
+          'incidentId', 'userId', 'priority', 'score', 'userResponse', 'deliveryStatus', 'state'
         ])
+        && (request.resource.data.keys().hasAny(['eventTimestamp', 'eventTimestampIso']))
         && request.resource.data.score is number
         && request.resource.data.score >= 0
         && request.resource.data.score <= 100
-        && request.resource.data.userResponse in ['HELP', 'SAFE', 'NO_RESPONSE', 'CANCELLED', 'PENDING']
-        && request.resource.data.state in ['PENDING', 'ESCALATED', 'CANCELLED', 'RESOLVED'];
+        && request.resource.data.userResponse in [
+          'HELP', 'SAFE', 'NO_RESPONSE', 'CANCELLED', 'PENDING',
+          'USER_I_NEED_HELP_P0', 'NO_RESPONSE_AFTER_COUNTDOWN', 'CANCELLED_SAFE'
+        ]
+        && request.resource.data.state in [
+          'PENDING', 'ESCALATED', 'CANCELLED', 'RESOLVED',
+          'ESCALATING', 'ALERT_QUEUED', 'ALERT_SENT', 'DELIVERY_FAILED', 'OPEN', 'ACKNOWLEDGED'
+        ];
 
       // Only the owning app user may update response/state/location fields (no deletion).
       allow update: if isSignedIn()
         && resource.data.userId == request.auth.uid
         && request.resource.data.userId == resource.data.userId
-        && request.resource.data.incidentId == resource.data.incidentId
-        && request.resource.data.eventTimestamp == resource.data.eventTimestamp;
+        && request.resource.data.incidentId == resource.data.incidentId;
 
       allow delete: if false;
     }

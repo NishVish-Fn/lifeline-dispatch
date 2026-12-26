@@ -1,7 +1,10 @@
 import { useState } from 'react';
+import type { RawApkIncidentPayload } from '../lib/appContract';
+import type { CrashDetectionAnalysis } from '../lib/crashDetector';
 import { SCENARIOS, type SimulationScenario } from '../lib/scenarios';
 import { resolveJunctionConflict } from '../lib/simulation';
 import type { DispatchLevel } from '../types/domain';
+import { ApkSensorPanel } from './ApkSensorPanel';
 
 interface SimulatorScreenProps {
   simRunning: boolean;
@@ -14,6 +17,7 @@ interface SimulatorScreenProps {
   onLoadScenario: (scenario: SimulationScenario) => void;
   onTriggerRateLimitTest: () => void;
   onTriggerFakeIncident: () => void;
+  onEmitApkIncident: (payload: RawApkIncidentPayload, analysis: CrashDetectionAnalysis) => void;
 }
 
 export function SimulatorScreen({
@@ -26,7 +30,8 @@ export function SimulatorScreen({
   onToggleOfflineBanner,
   onLoadScenario,
   onTriggerRateLimitTest,
-  onTriggerFakeIncident
+  onTriggerFakeIncident,
+  onEmitApkIncident
 }: SimulatorScreenProps) {
   const [levelA, setLevelA] = useState<DispatchLevel>('D2');
   const [levelB, setLevelB] = useState<DispatchLevel>('D1');
@@ -69,6 +74,9 @@ export function SimulatorScreen({
           </div>
         </div>
       </section>
+
+      {/* APK Sensor Telemetry Crash Replay */}
+      <ApkSensorPanel onEmitApkIncident={onEmitApkIncident} />
 
       {/* Scenario Presets */}
       <section className="panel-card">

@@ -1,6 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createBengaluruSeed } from './data/bengaluruSeed';
 import { BENGALURU_TRAFFIC_CORRIDORS, spatialTrafficAtCoord } from './data/trafficCorridors';
+import { normalizeAppIncident, type RawApkIncidentPayload } from './lib/appContract';
+import {
+  buildApkIncidentFromAnalysis,
+  parseApkSensorCsv,
+  scoreSensorTrace,
+  type CrashDetectionAnalysis
+} from './lib/crashDetector';
+import {
+  commitFirestoreDispatchTransaction,
+  getLiveFirebaseClients,
+  subscribeLiveIncidents
+} from './lib/firebaseLive';
 import {
   advancePreArrivalOffer,
   allocateMultiplePatients,
@@ -96,6 +108,7 @@ export function App() {
   const [preArrivalOffers, setPreArrivalOffers] = useState<PreArrivalOffer[]>([]);
   const [recentReportsByUser, setRecentReportsByUser] = useState<Record<string, number[]>>({});
   const [toast, setToast] = useState<string | null>(null);
+  const [liveFirebaseProject, setLiveFirebaseProject] = useState<string | null>(null);
 
   // Real road route states (fetched via queued OSRM / ORS / fallback)
   const [unitOrigins, setUnitOrigins] = useState<Record<string, UnitOriginPoint>>(() => {
@@ -137,6 +150,43 @@ export function App() {
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
+  }, []);
+
+  // Live Firestore `incidents` subscription when VITE_FIREBASE_* env vars are configured
+  useEffect(() => {
+    const clients = getLiveFirebaseClients();
+    if (!clients) return;
+    setLiveFirebaseProject(clients.app.options.projectId ?? 'firebase-live');
+    return subscribeLiveIncidents(
+      (liveList) => {
+        if (liveList.length === 0) return;
+        setIncidents((prev) => {
+          const map = new Map(prev.map((i) => [i.incidentId, i]));
+          for (const item of liveList) map.set(item.incidentId, item);
+          return Array.from(map.values());
+        });
+        setDispatchStates((prev) => {
+          const next = { ...prev };
+          for (const item of liveList) {
+            if (!next[item.incidentId]) {
+              next[item.incidentId] = {
+                incidentId: item.incidentId,
+                status: item.latitude === null ? 'NO_LOCATION' : item.state === 'PENDING' ? 'PENDING_APP' : 'AWAITING_CONFIRMATION',
+                triageAnswers: { ...EMPTY_TRIAGE_ANSWERS },
+                hazards: { fire: false, entrapment: false, hazard: false },
+                assignedUnitIds: [],
+                recommendedHospitalId: null,
+                notes: ['Synced live from Firestore incidents collection.'],
+                flags: [],
+                version: 1
+              };
+            }
+          }
+          return next;
+        });
+      },
+      (errMsg) => setOfflineBanner(errMsg)
+    );
   }, []);
 
   // Load real street geometry for the 4 simulated Bengaluru traffic corridors (fetched once, cached)
@@ -569,6 +619,13 @@ export function App() {
     setAuditLog(res.next.auditLog);
     setProcessedKeys(res.next.processedKeys);
     captureUnitOrigins(unitIds);
+    void commitFirestoreDispatchTransaction({
+      incidentId,
+      unitIds,
+      hospitalId: rec.hospital?.hospital.hospitalId ?? null,
+      dispatchState: res.next.dispatchStates[incidentId],
+      auditEntry: res.next.auditLog[0]
+    }).catch((e) => setOfflineBanner(e instanceof Error ? e.message : 'Firestore write failed'));
     setToast(`Dispatched ${unitIds.join(', ')} to ${incidentId} (atomic transaction logged).`);
   };
 
@@ -986,6 +1043,53 @@ export function App() {
     setToast(`Injected ${id} (score ${score}).`);
   };
 
+  const handleEmitApkIncident = (payload: RawApkIncidentPayload, analysis: CrashDetectionAnalysis) => {
+    const normalized = normalizeAppIncident(payload, Date.now());
+    setIncidents((prev) => [normalized, ...prev.filter((i) => i.incidentId !== normalized.incidentId)]);
+    setDispatchStates((prev) => ({
+      ...prev,
+      [normalized.incidentId]: {
+        incidentId: normalized.incidentId,
+        status: 'AWAITING_CONFIRMATION',
+        triageAnswers: { ...EMPTY_TRIAGE_ANSWERS },
+        hazards: { fire: false, entrapment: false, hazard: false },
+        assignedUnitIds: [],
+        recommendedHospitalId: null,
+        notes: [analysis.summary, `APK reasons: ${analysis.reasonCodes.join(', ')}`],
+        flags: ['APK_SENSOR_REPLAY'],
+        version: 1
+      }
+    }));
+    setSelectedIncidentId(normalized.incidentId);
+    appendAudit(
+      'APK_CRASH_DETECTED',
+      normalized.incidentId,
+      {
+        score: analysis.score,
+        accelPeakG: analysis.features.accelPeakG,
+        accelMaxJerkGPerSec: analysis.features.accelMaxJerkGPerSec,
+        gyroPeakDps: analysis.features.gyroPeakDps,
+        speedDropKmh: analysis.features.gpsSpeedDropKmh,
+        reasonCodes: analysis.reasonCodes
+      },
+      `APK sensor detector triggered (${analysis.priority}, score ${analysis.score}/100): ${analysis.reasonCodes.join(', ')}.`
+    );
+    setToast(`APK crash detected (${normalized.incidentId}, score ${analysis.score}/100) — added to live queue.`);
+  };
+
+  const handleTriggerApkCrashDemo = async () => {
+    try {
+      const resp = await fetch('/assets/synthetic/crash_like.csv');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      const analysis = scoreSensorTrace(parseApkSensorCsv(text));
+      const payload = buildApkIncidentFromAnalysis(analysis);
+      handleEmitApkIncident(payload, analysis);
+    } catch (e) {
+      setToast(`Failed to load APK crash trace: ${e instanceof Error ? e.message : 'unknown error'}`);
+    }
+  };
+
   const handleTriggerRateLimitTest = () => {
     const now = Date.now();
     const uid = 'usr-demo-repeat';
@@ -1137,7 +1241,13 @@ export function App() {
               return <span className={`badge ${badgeCls}`}>{label}</span>;
             })()}
             <span className={`badge ${offlineBanner ? 'badge-red' : 'badge-green'}`}>
-              {offlineBanner ? 'Offline (stale cache)' : simRunning ? 'Sim running (real road tick)' : 'Sim paused'}
+              {offlineBanner
+                ? 'Offline (stale cache)'
+                : liveFirebaseProject
+                  ? `Live Firestore (${liveFirebaseProject})`
+                  : simRunning
+                    ? 'Sim running (real road tick)'
+                    : 'Local seed live'}
             </span>
           </div>
         </div>
@@ -1191,6 +1301,7 @@ export function App() {
           autoDispatchDemo={autoDispatchDemo}
           onToggleAutoDispatch={handleToggleAutoDispatch}
           onRunMlAutoDispatchNow={runMlAutoDispatchPass}
+          onTriggerApkCrashDemo={() => void handleTriggerApkCrashDemo()}
           nowMs={nowMs}
         />
       ) : activeNav === 'Queue' ? (
@@ -1255,6 +1366,7 @@ export function App() {
           onLoadScenario={handleLoadScenario}
           onTriggerRateLimitTest={handleTriggerRateLimitTest}
           onTriggerFakeIncident={handleTriggerFakeIncident}
+          onEmitApkIncident={handleEmitApkIncident}
         />
       ) : activeNav === 'Metrics' ? (
         <MetricsScreen

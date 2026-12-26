@@ -59,6 +59,7 @@ interface DashboardScreenProps {
   autoDispatchDemo: boolean;
   onToggleAutoDispatch: (enabled: boolean) => void;
   onRunMlAutoDispatchNow: () => void;
+  onTriggerApkCrashDemo: () => void;
   nowMs: number;
 }
 
@@ -96,6 +97,7 @@ export function DashboardScreen({
   autoDispatchDemo,
   onToggleAutoDispatch,
   onRunMlAutoDispatchNow,
+  onTriggerApkCrashDemo,
   nowMs
 }: DashboardScreenProps) {
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('ALL');
@@ -392,6 +394,14 @@ export function DashboardScreen({
               onClick={onToggleTrafficLayer}
             >
               Traffic layer: {showTrafficLayer ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger-outline btn-sm"
+              onClick={onTriggerApkCrashDemo}
+              title="Runs crash_like.csv (50 Hz) from app-standard-debug.apk through detector into live queue"
+            >
+              Simulate APK crash
             </button>
             {closures.map((c) => (
               <button

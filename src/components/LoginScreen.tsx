@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { getFirebaseEnvConfig } from '../lib/firebaseConfig';
+import { signInLiveUser } from '../lib/firebaseLive';
 import type { UserRole } from '../types/domain';
 
 export interface SessionUser {
@@ -44,9 +45,32 @@ const DEMO_ACCOUNTS: Array<{ user: SessionUser; summary: string; access: string 
 
 export function LoginScreen({ onSignIn }: LoginScreenProps) {
   const [selectedUid, setSelectedUid] = useState(DEMO_ACCOUNTS[0].user.uid);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
   const fb = getFirebaseEnvConfig();
 
   const chosen = DEMO_ACCOUNTS.find((a) => a.user.uid === selectedUid) ?? DEMO_ACCOUNTS[0];
+
+  const handleLiveAuth = async () => {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const uid = await signInLiveUser(email.trim(), password);
+      onSignIn({
+        uid,
+        displayName: email.trim(),
+        role: chosen.user.role,
+        unitId: chosen.user.unitId,
+        hospitalId: chosen.user.hospitalId
+      });
+    } catch (e) {
+      setAuthError(e instanceof Error ? e.message : 'Firebase Auth sign-in failed');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   return (
     <div className="login-wrap">
@@ -58,11 +82,37 @@ export function LoginScreen({ onSignIn }: LoginScreenProps) {
         </p>
 
         <div className="alert-box alert-box-amber">
-          <strong>Simulation authentication:</strong>{' '}
+          <strong>{fb.configured ? 'Live Firebase Spark Auth Ready' : 'Simulation authentication'}:</strong>{' '}
           {fb.configured
-            ? `Firebase Spark project (${fb.projectId}) detected. Local demo accounts are also enabled for POC testing.`
+            ? `Connected to Firebase project "${fb.projectId}". Sign in with Firebase Auth credentials or enter a POC demo role below.`
             : 'No VITE_FIREBASE_* environment variables configured. Running in local simulation mode — not connected to live Firebase Auth/Firestore.'}
         </div>
+
+        {fb.configured && (
+          <div style={{ border: '1px solid #bcc5d0', padding: 12, marginBottom: 14, background: '#f8fafc', borderRadius: 2 }}>
+            <div className="field-label">Firebase Auth Sign-In (Production / Live Project)</div>
+            {authError && <div className="alert-box alert-box-red">{authError}</div>}
+            <div className="form-grid" style={{ marginBottom: 8 }}>
+              <input
+                type="email"
+                className="text-input"
+                placeholder="Dispatcher / Staff email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+              <input
+                type="password"
+                className="text-input"
+                placeholder="Password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <button type="button" className="btn btn-primary" disabled={authBusy || !email || !password} onClick={() => void handleLiveAuth()}>
+                {authBusy ? 'Signing in…' : 'Sign in via Firebase'}
+              </button>
+            </div>
+          </div>
+        )}
 
         <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
           <legend className="field-label">Select a demo role to enter:</legend>
