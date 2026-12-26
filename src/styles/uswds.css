@@ -619,16 +619,12 @@ textarea {
   padding-top: 0;
 }
 
-.ll-origin-pin {
+.ll-origin-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
   background: #ffffff;
-  color: #162e51;
-  border: 1.5px solid #162e51;
-  font-family: var(--font-sans);
-  font-size: 9.5px;
-  font-weight: 700;
-  padding: 1px 4px;
-  border-radius: 2px;
-  white-space: nowrap;
+  border: 3px solid #162e51;
 }
 
 /* Crisp directional rotating vehicle SVG markers */

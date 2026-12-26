@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createBengaluruSeed } from './data/bengaluruSeed';
-import { BENGALURU_TRAFFIC_CORRIDORS, segmentTrafficAtIndex } from './data/trafficCorridors';
+import { BENGALURU_TRAFFIC_CORRIDORS, spatialTrafficAtCoord } from './data/trafficCorridors';
 import {
   advancePreArrivalOffer,
   allocateMultiplePatients,
@@ -255,13 +255,7 @@ export function App() {
           if (!active || active.route.coordinates.length < 2) {
             return { ...u, status: 'en_route' };
           }
-          const segT = segmentTrafficAtIndex(
-            active.targetKey,
-            active.segmentIndex,
-            Math.max(1, active.route.coordinates.length - 1),
-            trafficFactor,
-            weatherFactor
-          );
+          const segT = spatialTrafficAtCoord(u.latitude, u.longitude, trafficFactor, weatherFactor);
           const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
           const moved = moveAlongPolyline(
             active.route.coordinates,
@@ -323,13 +317,7 @@ export function App() {
         if (u.status === 'transporting' && targetHosp) {
           const active = activeUnitRoutesRef.current[u.unitId];
           if (!active || active.route.coordinates.length < 2) return u;
-          const segT = segmentTrafficAtIndex(
-            active.targetKey,
-            active.segmentIndex,
-            Math.max(1, active.route.coordinates.length - 1),
-            trafficFactor,
-            weatherFactor
-          );
+          const segT = spatialTrafficAtCoord(u.latitude, u.longitude, trafficFactor, weatherFactor);
           const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
           const moved = moveAlongPolyline(
             active.route.coordinates,

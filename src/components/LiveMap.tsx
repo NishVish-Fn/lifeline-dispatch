@@ -3,7 +3,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
   resolveCorridorTraffic,
-  segmentTrafficAtIndex,
+  spatialTrafficAtCoord,
   type TrafficCorridorDef,
   type TrafficLevel
 } from '../data/trafficCorridors';
@@ -523,13 +523,13 @@ export function LiveMap({
         L.marker([origin.lat, origin.lng], {
           icon: L.divIcon({
             className: '',
-            html: `<div class="ll-origin-pin">From: ${u.unitId}</div>`,
-            iconSize: [74, 18],
-            iconAnchor: [37, 9]
+            html: `<div class="ll-origin-dot" title="Origin: ${origin.label}"></div>`,
+            iconSize: [12, 12],
+            iconAnchor: [6, 6]
           }),
           zIndexOffset: 220
         })
-          .bindTooltip(`Origin: ${origin.label} (${u.callSign})`)
+          .bindTooltip(`From (Origin): ${origin.label} · ${u.callSign}`)
           .addTo(layerGroup);
       }
 
@@ -560,17 +560,15 @@ export function LiveMap({
         ).addTo(layerGroup);
       }
 
-      // Upcoming navigation path (Google-Maps-style navy/blue casing + traffic segments)
+      // Upcoming navigation path (Google-Maps-style navy/blue casing + spatially consistent traffic segments)
       if (showTrafficLayer && !isFallback) {
-        const totalSegs = Math.max(1, coords.length - 1);
         for (let i = active.segmentIndex; i < coords.length - 1; i++) {
           const pA: [number, number] =
             i === active.segmentIndex ? [u.latitude, u.longitude] : coords[i];
           const pB = coords[i + 1];
-          const segT = segmentTrafficAtIndex(
-            active.targetKey,
-            i,
-            totalSegs,
+          const segT = spatialTrafficAtCoord(
+            (pA[0] + pB[0]) / 2,
+            (pA[1] + pB[1]) / 2,
             trafficFactor,
             weatherFactor
           );
@@ -589,7 +587,7 @@ export function LiveMap({
             lineJoin: 'round'
           })
             .bindTooltip(
-              `${u.callSign} (${u.status}) · ${segT.label} (sim) · ${active.route.distanceKm.toFixed(1)} km`
+              `${u.callSign} (${u.status}) · ${segT.label} (sim) · ${active.route.distanceKm.toFixed(1)} km · ${active.route.optimizationReason ?? ''}`
             )
             .addTo(layerGroup);
         }

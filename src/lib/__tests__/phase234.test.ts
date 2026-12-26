@@ -363,6 +363,38 @@ describe('Extreme cases, routing stability, junction conflicts & benchmark', () 
     expect(chosen.toLabel).toBe('Indiranagar Trauma (Demo)');
   });
 
+  it('picks a faster clear green road route over a jammed Inner Ring Rd route', () => {
+    // Route A goes straight down Inner Ring Rd (heavy/severe corridor)
+    const jammedIrr = {
+      distanceKm: 2.7,
+      baseDurationMin: 4.5,
+      source: 'osrm' as const,
+      coordinates: [
+        [12.9566, 77.6428] as [number, number],
+        [12.945, 77.634] as [number, number],
+        [12.9336, 77.6248] as [number, number]
+      ]
+    };
+    // Route B bypasses along MG Rd / clear side streets (2.6 km free flow)
+    const clearBypass = {
+      distanceKm: 2.6,
+      baseDurationMin: 4.2,
+      source: 'osrm' as const,
+      coordinates: [
+        [12.9756, 77.6012] as [number, number],
+        [12.976, 77.615] as [number, number],
+        [12.9762, 77.6301] as [number, number]
+      ]
+    };
+    const chosen = selectOptimalConditionRoute([jammedIrr, clearBypass], {
+      closures: [],
+      trafficFactor: 1.35,
+      weatherFactor: 1.0
+    });
+    expect(chosen.distanceKm).toBeCloseTo(2.6, 1);
+    expect(chosen.rejectedAlternatives?.[0].etaMinutes).toBeGreaterThan(chosen.etaMinutes);
+  });
+
   it('resolves junction conflicts by dispatch level then arrival time', () => {
     expect(resolveJunctionConflict('A', 'D2', 1, 'B', 'D1', 5).proceedFirst).toBe('B');
     expect(resolveJunctionConflict('A', 'D1', 2, 'B', 'D1', 6).proceedFirst).toBe('A');

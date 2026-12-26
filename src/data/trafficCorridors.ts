@@ -1,3 +1,5 @@
+import { haversineKm } from '../lib/geo';
+
 export type TrafficLevel = 'free' | 'moderate' | 'heavy' | 'severe';
 
 export interface TrafficCorridorDef {
@@ -120,23 +122,57 @@ export function resolveCorridorTraffic(
   return { level: 'free', speedFactor: 1.0, label: 'Free flow', color: '#188038' };
 }
 
+function pointToSegmentDistKm(
+  lat: number,
+  lng: number,
+  a: [number, number],
+  b: [number, number]
+): number {
+  const ax = a[1];
+  const ay = a[0];
+  const bx = b[1];
+  const by = b[0];
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((lng - ax) * dx + (lat - ay) * dy) / len2));
+  const pLat = ay + t * dy;
+  const pLng = ax + t * dx;
+  return haversineKm(lat, lng, pLat, pLng);
+}
+
 /**
- * Deterministic simulated per-segment traffic pattern along any road route polyline.
+ * Single source of truth for spatial simulated traffic at any geographic coordinate (lat, lng).
+ * Used identically by route optimization (`routing.ts`), vehicle kinematics (`App.tsx`),
+ * and map rendering (`LiveMap.tsx`) so displayed congestion always matches route choice and speed.
  */
-export function segmentTrafficAtIndex(
-  routeKey: string,
-  segmentIndex: number,
-  totalSegments: number,
+export function spatialTrafficAtCoord(
+  lat: number,
+  lng: number,
   trafficFactor: number,
   weatherFactor: number
 ): { level: TrafficLevel; speedFactor: number; label: string; color: string } {
-  const bucket = Math.floor(segmentIndex / Math.max(1, Math.min(4, Math.ceil(totalSegments / 6))));
-  let h = bucket * 31;
-  for (let i = 0; i < routeKey.length; i++) {
-    h = (h * 31 + routeKey.charCodeAt(i)) % 997;
+  // Check proximity to defined Bengaluru arterial traffic corridors (within ~240 m)
+  let worstCorridorLevel: TrafficLevel | null = null;
+  const rank: Record<TrafficLevel, number> = { free: 0, moderate: 1, heavy: 2, severe: 3 };
+
+  for (const c of BENGALURU_TRAFFIC_CORRIDORS) {
+    const distKm = pointToSegmentDistKm(lat, lng, c.start, c.end);
+    if (distKm <= 0.24) {
+      if (!worstCorridorLevel || rank[c.baseCongestion] > rank[worstCorridorLevel]) {
+        worstCorridorLevel = c.baseCongestion;
+      }
+    }
   }
-  const mod = h % 12;
-  const base: TrafficLevel =
-    mod < 2 ? 'severe' : mod < 4 ? 'heavy' : mod < 7 ? 'moderate' : 'free';
+
+  if (worstCorridorLevel) {
+    return resolveCorridorTraffic(worstCorridorLevel, trafficFactor, weatherFactor);
+  }
+
+  // Deterministic street-cell congestion (~300m grid) for non-corridor side streets (mostly clear/moderate)
+  const cellLat = Math.round(lat * 350);
+  const cellLng = Math.round(lng * 350);
+  const hash = Math.abs((cellLat * 73856093) ^ (cellLng * 19349663)) % 10;
+  const base: TrafficLevel = hash === 0 ? 'heavy' : hash <= 3 ? 'moderate' : 'free';
   return resolveCorridorTraffic(base, trafficFactor, weatherFactor);
 }

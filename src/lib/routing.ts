@@ -1,6 +1,6 @@
-import { segmentTrafficAtIndex } from '../data/trafficCorridors';
+import { spatialTrafficAtCoord } from '../data/trafficCorridors';
 import type { RoadClosure, RouteEstimate } from '../types/domain';
-import { estimateStraightLineRoute } from './geo';
+import { estimateStraightLineRoute, haversineKm } from './geo';
 import { isRouteAffectedByClosure } from './recommend';
 
 export interface RouteOptions {
@@ -27,7 +27,7 @@ export interface RouteCandidate {
 
 const routeCache = new Map<string, { value: RouteEstimate; savedAt: number }>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const STORAGE_KEY = 'lifeline_route_cache_v2';
+const STORAGE_KEY = 'lifeline_route_cache_v3';
 let lastExternalCallMs = 0;
 
 function makeCacheKey(
@@ -118,12 +118,12 @@ export function polylineHitsClosure(
 }
 
 /**
- * Evaluates a candidate road polyline under live conditions:
- * road duration, simulated segment traffic speed drops, weather multiplier, and road closures.
+ * Evaluates a candidate road polyline by integrating travel time segment-by-segment
+ * using exact segment distance, spatial simulated traffic, weather multiplier, and road closures.
  */
 export function scoreRouteUnderConditions(
   candidate: RouteCandidate,
-  routeKey: string,
+  _routeKey: string,
   closures: RoadClosure[],
   trafficFactor: number,
   weatherFactor: number
@@ -134,24 +134,31 @@ export function scoreRouteUnderConditions(
   penaltyCost: number;
 } {
   const hitClosure = polylineHitsClosure(candidate.coordinates, closures);
-  const totalSegs = Math.max(1, candidate.coordinates.length - 1);
-  let speedFactorSum = 0;
+  const coords = candidate.coordinates;
+  let totalMinutes = 0;
   let heavySegments = 0;
 
-  for (let i = 0; i < totalSegs; i++) {
-    const segT = segmentTrafficAtIndex(routeKey, i, totalSegs, trafficFactor, weatherFactor);
-    speedFactorSum += segT.speedFactor;
+  // Infer free-flow road speed from OSRM's duration or default 38 km/h
+  const baseSpeedKmh =
+    candidate.baseDurationMin > 0.1
+      ? Math.max(22, Math.min(55, (candidate.distanceKm / candidate.baseDurationMin) * 60))
+      : 38;
+
+  for (let i = 0; i < coords.length - 1; i++) {
+    const a = coords[i];
+    const b = coords[i + 1];
+    const segKm = haversineKm(a[0], a[1], b[0], b[1]);
+    const midLat = (a[0] + b[0]) / 2;
+    const midLng = (a[1] + b[1]) / 2;
+    const segT = spatialTrafficAtCoord(midLat, midLng, trafficFactor, weatherFactor);
     if (segT.level === 'heavy' || segT.level === 'severe') {
       heavySegments++;
     }
+    const segSpeedKmh = Math.max(5, (baseSpeedKmh * segT.speedFactor) / (trafficFactor * weatherFactor));
+    totalMinutes += (segKm / segSpeedKmh) * 60;
   }
 
-  const avgSpeedFactor = Math.max(0.22, speedFactorSum / totalSegs);
-  const baseMin = Math.max(0.5, candidate.baseDurationMin);
-  // Condition-adjusted travel time: base duration / traffic speed factor * weather delay
-  const conditionEta = Number(
-    ((baseMin / avgSpeedFactor) * trafficFactor * weatherFactor).toFixed(1)
-  );
+  const conditionEta = Number(Math.max(0.5, totalMinutes).toFixed(1));
   const closurePenalty = hitClosure ? 999 : 0;
 
   return {
@@ -433,42 +440,51 @@ export async function fetchRoadRoute(
           coordinates: r.geometry.coordinates.map(([lng, lat]) => [lat, lng])
         }));
 
-        // If every OSRM candidate passes through an active road closure, synthesize a clear detour waypoint!
-        const allBlocked =
+        // If any candidate hits a closure or heavy traffic and we only got 1 route, synthesize perpendicular bypasses via OSRM
+        const bestInitial = candidates.length > 0 ? selectOptimalConditionRoute(candidates, { ...options, previousRoute: null }) : null;
+        const needBypassSearch =
           candidates.length > 0 &&
-          candidates.every((c) => polylineHitsClosure(c.coordinates, options.closures) !== null);
-        if (allBlocked) {
-          const blockedBy = polylineHitsClosure(candidates[0].coordinates, options.closures)!;
+          (candidates.every((c) => polylineHitsClosure(c.coordinates, options.closures) !== null) ||
+            (candidates.length === 1 && (bestInitial?.etaMinutes ?? 0) > 4.0));
+
+        if (needBypassSearch) {
+          const hitClosure = polylineHitsClosure(candidates[0].coordinates, options.closures);
+          const pivotLat = hitClosure ? hitClosure.latitude : (fromLat + toLat) / 2;
+          const pivotLng = hitClosure ? hitClosure.longitude : (fromLng + toLng) / 2;
           const dLat = toLat - fromLat;
           const dLng = toLng - fromLng;
           const len = Math.max(1e-6, Math.hypot(dLat, dLng));
-          const offsetDeg = (blockedBy.radiusMeters + 450) / 111320;
-          const viaLat = blockedBy.latitude + (-dLng / len) * offsetDeg;
-          const viaLng = blockedBy.longitude + (dLat / len) * offsetDeg;
-          const detourUrl = `https://router.project-osrm.org/route/v1/driving/${fromLng},${fromLat};${viaLng.toFixed(5)},${viaLat.toFixed(5)};${toLng},${toLat}?overview=full&geometries=geojson`;
-          try {
-            lastExternalCallMs = Date.now();
-            const dResp = await fetch(detourUrl);
-            if (dResp.ok) {
-              const dData = (await dResp.json()) as {
-                routes?: Array<{
-                  distance: number;
-                  duration: number;
-                  geometry: { coordinates: Array<[number, number]> };
-                }>;
-              };
-              const dRoute = dData.routes?.[0];
-              if (dRoute) {
-                candidates.push({
-                  distanceKm: dRoute.distance / 1000,
-                  baseDurationMin: dRoute.duration / 60,
-                  source: 'osrm',
-                  coordinates: dRoute.geometry.coordinates.map(([lng, lat]) => [lat, lng])
-                });
+          const offsetDeg = hitClosure ? (hitClosure.radiusMeters + 480) / 111320 : 0.0055;
+          const sideSigns = hitClosure ? [1] : [1, -1];
+
+          for (const sign of sideSigns) {
+            const viaLat = pivotLat + sign * (-dLng / len) * offsetDeg;
+            const viaLng = pivotLng + sign * (dLat / len) * offsetDeg;
+            const detourUrl = `https://router.project-osrm.org/route/v1/driving/${fromLng},${fromLat};${viaLng.toFixed(5)},${viaLat.toFixed(5)};${toLng},${toLat}?overview=full&geometries=geojson`;
+            try {
+              lastExternalCallMs = Date.now();
+              const dResp = await fetch(detourUrl);
+              if (dResp.ok) {
+                const dData = (await dResp.json()) as {
+                  routes?: Array<{
+                    distance: number;
+                    duration: number;
+                    geometry: { coordinates: Array<[number, number]> };
+                  }>;
+                };
+                const dRoute = dData.routes?.[0];
+                if (dRoute) {
+                  candidates.push({
+                    distanceKm: dRoute.distance / 1000,
+                    baseDurationMin: dRoute.duration / 60,
+                    source: 'osrm',
+                    coordinates: dRoute.geometry.coordinates.map(([lng, lat]) => [lat, lng])
+                  });
+                }
               }
+            } catch {
+              // Keep existing candidates if bypass query fails
             }
-          } catch {
-            // Keep initial candidates if detour subcall fails
           }
         }
 
