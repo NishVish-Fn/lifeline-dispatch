@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createBengaluruSeed } from './data/bengaluruSeed';
+import { BENGALURU_TRAFFIC_CORRIDORS, segmentTrafficAtIndex } from './data/trafficCorridors';
 import {
   advancePreArrivalOffer,
   allocateMultiplePatients,
@@ -30,7 +31,7 @@ import type {
   TriageAnswers
 } from './types/domain';
 import { DashboardScreen } from './components/DashboardScreen';
-import { type ActiveUnitRouteState } from './components/LiveMap';
+import { type ActiveUnitRouteState, type LoadedCorridor } from './components/LiveMap';
 import { HospitalsScreen } from './components/HospitalsScreen';
 import { LoginScreen, type SessionUser } from './components/LoginScreen';
 import { MetricsScreen } from './components/MetricsScreen';
@@ -93,6 +94,8 @@ export function App() {
     units: Record<string, RouteEstimate>;
     hospital: RouteEstimate | null;
   }>({ units: {}, hospital: null });
+  const [trafficCorridors, setTrafficCorridors] = useState<LoadedCorridor[]>([]);
+  const [showTrafficLayer, setShowTrafficLayer] = useState(true);
 
   useEffect(() => {
     activeUnitRoutesRef.current = activeUnitRoutes;
@@ -116,26 +119,62 @@ export function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Fetch REAL road routes (OSRM / ORS) for active moving units whenever their target or road flags change
+  // Load real street geometry for the 4 simulated Bengaluru traffic corridors (fetched once, cached)
   useEffect(() => {
-    let cancelled = false;
-    for (const u of units) {
+    let mounted = true;
+    for (const def of BENGALURU_TRAFFIC_CORRIDORS) {
+      void fetchRoadRouteQueued(def.start[0], def.start[1], def.end[0], def.end[1], {
+        closures: [],
+        trafficFactor: 1,
+        weatherFactor: 1,
+        routingServiceDown
+      }).then((route) => {
+        if (!mounted) return;
+        setTrafficCorridors((prev) => {
+          const rest = prev.filter((p) => p.def.id !== def.id);
+          return [...rest, { def, coordinates: route.coordinates, source: route.source }];
+        });
+      });
+    }
+    return () => {
+      mounted = false;
+    };
+  }, [routingServiceDown]);
+
+  // Stable signature that ONLY changes when a unit's ASSIGNMENT/STATUS/CLOSURES change — NOT on every lat/lng tick!
+  const activeRouteSignature = useMemo(() => {
+    const closureSig = closures.filter((c) => c.active).map((c) => c.id).sort().join(',');
+    const unitPart = units
+      .filter((u) => (u.status === 'assigned' || u.status === 'en_route' || u.status === 'transporting') && u.activeIncidentId)
+      .map((u) => `${u.unitId}:${u.status}:${u.activeIncidentId}`)
+      .sort()
+      .join(';');
+    return `${unitPart}|${routingServiceDown}|${trafficFactor}|${weatherFactor}|${closureSig}`;
+  }, [units, closures, routingServiceDown, trafficFactor, weatherFactor]);
+
+  // Fetch REAL road routes (OSRM / ORS) for active moving units — NEVER cancelled by position ticks!
+  useEffect(() => {
+    const curUnits = unitsRef.current;
+    const curIncidents = incidentsRef.current;
+    const curStates = dispatchStatesRef.current;
+    const curHospitals = hospitalsRef.current;
+    const closureSig = closures.filter((c) => c.active).map((c) => c.id).sort().join(',');
+
+    for (const u of curUnits) {
       if (
         (u.status !== 'assigned' && u.status !== 'en_route' && u.status !== 'transporting') ||
         !u.activeIncidentId
       ) {
         continue;
       }
-      const inc = incidents.find((i) => i.incidentId === u.activeIncidentId);
-      const ds = dispatchStates[u.activeIncidentId];
-      const hosp = hospitals.find((h) => h.hospitalId === ds?.recommendedHospitalId) ?? hospitals[0];
+      const inc = curIncidents.find((i) => i.incidentId === u.activeIncidentId);
+      const ds = curStates[u.activeIncidentId];
+      const hosp = curHospitals.find((h) => h.hospitalId === ds?.recommendedHospitalId) ?? curHospitals[0];
       const destLat = u.status === 'transporting' ? hosp?.latitude : inc?.latitude;
       const destLng = u.status === 'transporting' ? hosp?.longitude : inc?.longitude;
       if (destLat == null || destLng == null) continue;
 
-      const closureSig = closures.filter((c) => c.active).map((c) => c.id).join(',');
       const targetKey = `${u.unitId}|${u.status}|${u.activeIncidentId}|${destLat.toFixed(4)},${destLng.toFixed(4)}|${routingServiceDown}|${trafficFactor}|${weatherFactor}|${closureSig}`;
-
       if (activeUnitRoutesRef.current[u.unitId]?.targetKey === targetKey) continue;
       if (inFlightUnitRouteKeysRef.current.has(targetKey)) continue;
       inFlightUnitRouteKeysRef.current.add(targetKey);
@@ -147,31 +186,26 @@ export function App() {
         routingServiceDown
       }).then((route) => {
         inFlightUnitRouteKeysRef.current.delete(targetKey);
-        if (cancelled) return;
-        setActiveUnitRoutes((prev) => ({
-          ...prev,
-          [u.unitId]: {
-            targetKey,
-            route,
-            progressKm: 0,
-            segmentIndex: 0,
-            headingDeg: 0,
-            slowedForTurn: false
-          }
-        }));
+        const stateObj: ActiveUnitRouteState = {
+          targetKey,
+          route,
+          progressKm: 0,
+          segmentIndex: 0,
+          headingDeg: 0,
+          slowedForTurn: false,
+          trafficStatus: 'free'
+        };
+        activeUnitRoutesRef.current = { ...activeUnitRoutesRef.current, [u.unitId]: stateObj };
+        setActiveUnitRoutes((prev) => ({ ...prev, [u.unitId]: stateObj }));
       });
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [units, incidents, dispatchStates, hospitals, closures, routingServiceDown, trafficFactor, weatherFactor]);
+  }, [activeRouteSignature, closures, routingServiceDown, trafficFactor, weatherFactor]);
 
-  // Moving-unit simulation tick: follows real road polyline vertices smoothly (with real-traffic slowdown on turns)
+  // Moving-unit simulation tick: follows real road polyline vertices smoothly (with turn + traffic congestion slowdown)
   const stepMovement = () => {
     const tickNow = Date.now();
     const eventsToLog: Array<{ action: string; incidentId: string | null; reason: string; unitId: string }> = [];
-    // Speed in km per tick (~40 km/h accelerated demo feel, slowed by traffic & weather multipliers)
-    const baseStepKm = Math.max(0.015, 0.048 / (trafficFactor * weatherFactor));
+    const baseStepKm = Math.max(0.015, 0.042 / (trafficFactor * weatherFactor));
     const nextRouteUpdates: Record<string, ActiveUnitRouteState> = {};
 
     setUnits((prevUnits) =>
@@ -188,7 +222,18 @@ export function App() {
           if (!active || active.route.coordinates.length < 2) {
             return { ...u, status: 'en_route' };
           }
-          const moved = moveAlongPolyline(active.route.coordinates, active.progressKm, baseStepKm);
+          const segT = segmentTrafficAtIndex(
+            active.targetKey,
+            active.segmentIndex,
+            Math.max(1, active.route.coordinates.length - 1),
+            trafficFactor,
+            weatherFactor
+          );
+          const moved = moveAlongPolyline(
+            active.route.coordinates,
+            active.progressKm,
+            baseStepKm * segT.speedFactor
+          );
           if (moved.arrived) {
             onSceneTicksRef.current[u.unitId] = 0;
             eventsToLog.push({
@@ -199,13 +244,16 @@ export function App() {
             });
             return { ...u, latitude: moved.lat, longitude: moved.lng, status: 'on_scene', locationUpdatedAt: tickNow };
           }
-          nextRouteUpdates[u.unitId] = {
+          const updatedRoute: ActiveUnitRouteState = {
             ...active,
             progressKm: moved.distanceKm,
             segmentIndex: moved.segmentIndex,
             headingDeg: moved.headingDeg,
-            slowedForTurn: moved.slowedForTurn
+            slowedForTurn: moved.slowedForTurn,
+            trafficStatus: segT.level
           };
+          nextRouteUpdates[u.unitId] = updatedRoute;
+          activeUnitRoutesRef.current[u.unitId] = updatedRoute;
           return { ...u, latitude: moved.lat, longitude: moved.lng, status: 'en_route', locationUpdatedAt: tickNow };
         }
 
@@ -237,7 +285,18 @@ export function App() {
         if (u.status === 'transporting' && targetHosp) {
           const active = activeUnitRoutesRef.current[u.unitId];
           if (!active || active.route.coordinates.length < 2) return u;
-          const moved = moveAlongPolyline(active.route.coordinates, active.progressKm, baseStepKm);
+          const segT = segmentTrafficAtIndex(
+            active.targetKey,
+            active.segmentIndex,
+            Math.max(1, active.route.coordinates.length - 1),
+            trafficFactor,
+            weatherFactor
+          );
+          const moved = moveAlongPolyline(
+            active.route.coordinates,
+            active.progressKm,
+            baseStepKm * segT.speedFactor
+          );
           if (moved.arrived) {
             delete onSceneTicksRef.current[u.unitId];
             eventsToLog.push({
@@ -248,13 +307,16 @@ export function App() {
             });
             return { ...u, latitude: moved.lat, longitude: moved.lng, status: 'available', activeIncidentId: null, locationUpdatedAt: tickNow };
           }
-          nextRouteUpdates[u.unitId] = {
+          const updatedRoute: ActiveUnitRouteState = {
             ...active,
             progressKm: moved.distanceKm,
             segmentIndex: moved.segmentIndex,
             headingDeg: moved.headingDeg,
-            slowedForTurn: moved.slowedForTurn
+            slowedForTurn: moved.slowedForTurn,
+            trafficStatus: segT.level
           };
+          nextRouteUpdates[u.unitId] = updatedRoute;
+          activeUnitRoutesRef.current[u.unitId] = updatedRoute;
           return { ...u, latitude: moved.lat, longitude: moved.lng, locationUpdatedAt: tickNow };
         }
 
@@ -955,6 +1017,9 @@ export function App() {
           units={units}
           activeUnitRoutes={activeUnitRoutes}
           selectedRecRoutes={selectedRecRoutes}
+          trafficCorridors={trafficCorridors}
+          showTrafficLayer={showTrafficLayer}
+          onToggleTrafficLayer={() => setShowTrafficLayer((v) => !v)}
           hospitals={hospitals}
           closures={closures}
           selectedIncidentId={selectedIncidentId}

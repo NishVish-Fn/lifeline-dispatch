@@ -1,6 +1,11 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import {
+  resolveCorridorTraffic,
+  segmentTrafficAtIndex,
+  type TrafficCorridorDef
+} from '../data/trafficCorridors';
 import type {
   AppIncident,
   DispatchLevel,
@@ -20,6 +25,13 @@ export interface ActiveUnitRouteState {
   segmentIndex: number;
   headingDeg: number;
   slowedForTurn: boolean;
+  trafficStatus: 'free' | 'moderate' | 'heavy';
+}
+
+export interface LoadedCorridor {
+  def: TrafficCorridorDef;
+  coordinates: Array<[number, number]>;
+  source: RouteEstimate['source'];
 }
 
 interface LiveMapProps {
@@ -34,13 +46,17 @@ interface LiveMapProps {
     units: Record<string, RouteEstimate>;
     hospital: RouteEstimate | null;
   };
+  trafficCorridors: LoadedCorridor[];
+  showTrafficLayer: boolean;
+  trafficFactor: number;
+  weatherFactor: number;
   hospitals: Hospital[];
   closures: RoadClosure[];
   selectedRecommendation: DispatchRecommendation | null;
   nowMs: number;
 }
 
-const BENGALURU_CENTER: [number, number] = [12.955, 77.625];
+const BENGALURU_CENTER: [number, number] = [12.952, 77.628];
 
 export function LiveMap({
   incidents,
@@ -51,6 +67,10 @@ export function LiveMap({
   units,
   activeUnitRoutes,
   selectedRecRoutes,
+  trafficCorridors,
+  showTrafficLayer,
+  trafficFactor,
+  weatherFactor,
   hospitals,
   closures,
   selectedRecommendation,
@@ -93,7 +113,54 @@ export function LiveMap({
 
     layerGroup.clearLayers();
 
-    // 1. Simulated road closures
+    // 1. Live Simulated Arterial Traffic Layer (Google-Maps-style Green/Amber/Red corridors on real streets)
+    if (showTrafficLayer) {
+      for (const corr of trafficCorridors) {
+        if (corr.coordinates.length < 2) continue;
+        const status = resolveCorridorTraffic(corr.def.baseCongestion, trafficFactor, weatherFactor);
+        const estSpeed = Math.max(6, Math.round(corr.def.freeSpeedKmh * status.speedFactor));
+
+        // Subtle dark casing so traffic colors pop clearly over OSM roads
+        L.polyline(corr.coordinates, {
+          color: '#1b1b1b',
+          weight: 8,
+          opacity: 0.28
+        }).addTo(layerGroup);
+
+        L.polyline(corr.coordinates, {
+          color: status.color,
+          weight: 5,
+          opacity: 0.85,
+          dashArray: corr.source === 'straight-line-fallback' ? '6, 5' : undefined
+        })
+          .bindTooltip(`${corr.def.name} · ${status.label} (~${estSpeed} km/h simulated)`)
+          .addTo(layerGroup);
+
+        // Compact pill label at midpoint of each major corridor
+        const midIdx = Math.floor(corr.coordinates.length / 2);
+        const midPt = corr.coordinates[midIdx];
+        const tagCls =
+          status.level === 'heavy'
+            ? 'll-traffic-heavy'
+            : status.level === 'moderate'
+              ? 'll-traffic-mod'
+              : 'll-traffic-free';
+        L.marker(midPt, {
+          icon: L.divIcon({
+            className: '',
+            html: `<div class="ll-traffic-pill ${tagCls}">${estSpeed} km/h · ${
+              status.level === 'heavy' ? 'JAM' : status.level === 'moderate' ? 'SLOW' : 'FREE'
+            }</div>`,
+            iconSize: [86, 18],
+            iconAnchor: [43, 9]
+          }),
+          interactive: false,
+          zIndexOffset: 50
+        }).addTo(layerGroup);
+      }
+    }
+
+    // 2. Simulated road closures
     for (const closure of closures) {
       if (!closure.active) continue;
       L.circle([closure.latitude, closure.longitude], {
@@ -108,7 +175,7 @@ export function LiveMap({
         .addTo(layerGroup);
     }
 
-    // 2. Real road route polylines for all active moving units (completed trail + remaining route)
+    // 3. Real road routes for all active moving units (segment-by-segment traffic color + completed trail)
     for (const u of units) {
       if (
         (u.status !== 'en_route' && u.status !== 'assigned' && u.status !== 'transporting') ||
@@ -119,60 +186,76 @@ export function LiveMap({
 
       const active = activeUnitRoutes[u.unitId];
       const isTransport = u.status === 'transporting';
-      const routeColor = isTransport ? '#2b7a3d' : '#1a4480';
+      const fallbackColor = isTransport ? '#2b7a3d' : '#1a4480';
 
       if (active && active.route.coordinates.length >= 2) {
         const coords = active.route.coordinates;
         const isFallback = active.route.source === 'straight-line-fallback';
 
-        // Completed road segment behind the vehicle (subtle faded line)
+        // Completed trail behind unit (muted thin line)
         if (active.segmentIndex > 0) {
-          const passed = [...coords.slice(0, active.segmentIndex + 1), [u.latitude, u.longitude] as [number, number]];
+          const passed = [
+            ...coords.slice(0, active.segmentIndex + 1),
+            [u.latitude, u.longitude] as [number, number]
+          ];
           L.polyline(passed, {
-            color: routeColor,
+            color: '#4a535e',
             weight: 3,
-            opacity: 0.28
+            opacity: 0.4
           }).addTo(layerGroup);
         }
 
-        // Remaining road path ahead (crisp solid line for real road routes; dashed for fallback)
-        const ahead = [[u.latitude, u.longitude] as [number, number], ...coords.slice(active.segmentIndex + 1)];
-        L.polyline(ahead, {
-          color: routeColor,
-          weight: isFallback ? 2.5 : 4,
-          dashArray: isFallback ? '6, 6' : undefined,
-          opacity: 0.92
-        })
-          .bindTooltip(
-            `${u.callSign} (${u.status}) · ${active.route.distanceKm.toFixed(1)} km · ${active.route.etaMinutes.toFixed(1)} min · ${
-              isFallback ? 'straight-line fallback' : `${active.route.source} road route`
-            }`
-          )
-          .addTo(layerGroup);
-      } else {
-        // Fallback straight-line while real OSRM road route is loading
-        const targetInc = incidents.find((i) => i.incidentId === u.activeIncidentId);
-        const recHospId = dispatchStates[u.activeIncidentId]?.recommendedHospitalId;
-        const targetHosp = hospitals.find((h) => h.hospitalId === recHospId) ?? hospitals[0];
-        const dest: [number, number] | null = isTransport && targetHosp
-          ? [targetHosp.latitude, targetHosp.longitude]
-          : targetInc && targetInc.latitude !== null && targetInc.longitude !== null
-            ? [targetInc.latitude, targetInc.longitude]
-            : null;
-        if (dest) {
-          L.polyline([[u.latitude, u.longitude], dest], {
-            color: routeColor,
-            weight: 2.5,
-            dashArray: '5, 6',
-            opacity: 0.7
+        // Remaining route ahead — dark casing + traffic-colored segments (or solid transport green)
+        if (showTrafficLayer && !isFallback) {
+          const totalSegs = Math.max(1, coords.length - 1);
+          for (let i = active.segmentIndex; i < coords.length - 1; i++) {
+            const pA: [number, number] =
+              i === active.segmentIndex ? [u.latitude, u.longitude] : coords[i];
+            const pB = coords[i + 1];
+            const segT = segmentTrafficAtIndex(
+              active.targetKey,
+              i,
+              totalSegs,
+              trafficFactor,
+              weatherFactor
+            );
+            L.polyline([pA, pB], {
+              color: '#162e51',
+              weight: 7,
+              opacity: 0.65
+            }).addTo(layerGroup);
+            L.polyline([pA, pB], {
+              color: segT.color,
+              weight: 4.5,
+              opacity: 0.96
+            })
+              .bindTooltip(
+                `${u.callSign} (${u.status}) · ${segT.label} (sim) · ${active.route.distanceKm.toFixed(1)} km · ${active.route.source} road route`
+              )
+              .addTo(layerGroup);
+          }
+        } else {
+          const ahead = [
+            [u.latitude, u.longitude] as [number, number],
+            ...coords.slice(active.segmentIndex + 1)
+          ];
+          L.polyline(ahead, {
+            color: fallbackColor,
+            weight: isFallback ? 2.5 : 4.5,
+            dashArray: isFallback ? '6, 6' : undefined,
+            opacity: 0.92
           })
-            .bindTooltip(`${u.callSign} → fetching road route...`)
+            .bindTooltip(
+              `${u.callSign} (${u.status}) · ${active.route.distanceKm.toFixed(1)} km · ${
+                isFallback ? 'straight-line fallback' : `${active.route.source} road route`
+              }`
+            )
             .addTo(layerGroup);
         }
       }
     }
 
-    // 2b. Recommended road routes for selected incident (uses fetched OSRM route when available)
+    // 4. Recommended road routes for selected incident
     const selectedInc = incidents.find((i) => i.incidentId === selectedIncidentId);
     if (
       selectedInc &&
@@ -199,19 +282,19 @@ export function LiveMap({
         const route = selectedRecRoutes.hospital ?? selectedRecommendation.hospital.route;
         const isFallback = route.source === 'straight-line-fallback';
         L.polyline(route.coordinates, {
-          color: '#2b7a3d',
+          color: '#1e602e',
           weight: isFallback ? 2.5 : 4,
           dashArray: isFallback ? '4, 6' : undefined,
           opacity: 0.85
         })
           .bindTooltip(
-            `Recommended hospital: ${selectedInc.incidentId} → ${selectedRecommendation.hospital.hospital.shortName}: ${route.etaMinutes.toFixed(1)} min (${route.distanceKm.toFixed(1)} km, ${isFallback ? 'straight-line fallback' : `${route.source} road route`})`
+            `Hospital route: ${selectedInc.incidentId} → ${selectedRecommendation.hospital.hospital.shortName}: ${route.etaMinutes.toFixed(1)} min (${route.distanceKm.toFixed(1)} km, ${isFallback ? 'straight-line fallback' : `${route.source} road route`})`
           )
           .addTo(layerGroup);
       }
     }
 
-    // 3. Fictional hospitals
+    // 5. Fictional hospitals
     for (const h of hospitals) {
       const readinessAgeMin = Math.round((nowMs - h.readinessUpdatedAt) / 60000);
       const isWarn = !h.accepting || readinessAgeMin > 30;
@@ -225,13 +308,17 @@ export function LiveMap({
       L.marker([h.latitude, h.longitude], { icon })
         .bindTooltip(
           `${h.name} · Level ${h.traumaLevel} · ED beds: ${availableBeds}/${h.emergencyBeds} · ${
-            !h.accepting ? 'NOT ACCEPTING' : readinessAgeMin > 30 ? `Unconfirmed (${readinessAgeMin}m ago)` : `Updated ${readinessAgeMin}m ago`
+            !h.accepting
+              ? 'NOT ACCEPTING'
+              : readinessAgeMin > 30
+                ? `Unconfirmed (${readinessAgeMin}m ago)`
+                : `Updated ${readinessAgeMin}m ago`
           }`
         )
         .addTo(layerGroup);
     }
 
-    // 4. Fictional units (with directional arrow rotation when moving on real roads)
+    // 6. Fictional units (live movement + traffic status tag)
     for (const u of units) {
       const ageSec = Math.max(0, Math.round((nowMs - u.locationUpdatedAt) / 1000));
       const stale = ageSec > FRESH_LOCATION_MAX_SECONDS;
@@ -245,9 +332,11 @@ export function LiveMap({
             : 'll-marker-unit-busy';
       const statusTag =
         u.status === 'en_route'
-          ? active?.slowedForTurn
-            ? ' TURN'
-            : ' EN'
+          ? active?.trafficStatus === 'heavy'
+            ? ' JAM'
+            : active?.slowedForTurn
+              ? ' TURN'
+              : ' EN'
           : u.status === 'transporting'
             ? ' →H'
             : u.status === 'on_scene'
@@ -259,19 +348,24 @@ export function LiveMap({
       const icon = L.divIcon({
         className: '',
         html: `<div class="ll-marker ${cls}">${shortTag}</div>`,
-        iconSize: [78, 22],
-        iconAnchor: [39, 11]
+        iconSize: [84, 22],
+        iconAnchor: [42, 11]
       });
-      L.marker([u.latitude, u.longitude], { icon, zIndexOffset: u.status === 'available' ? 300 : 800 })
+      L.marker([u.latitude, u.longitude], {
+        icon,
+        zIndexOffset: u.status === 'available' ? 300 : 900
+      })
         .bindTooltip(
           `${u.callSign} — ${u.label} · Status: ${u.status}${
-            active ? ` · Following ${active.route.source} route (${active.progressKm.toFixed(2)}/${active.route.distanceKm.toFixed(2)} km)` : ''
+            active
+              ? ` · ${active.route.source} route (${active.progressKm.toFixed(2)}/${active.route.distanceKm.toFixed(2)} km) · Traffic: ${active.trafficStatus}`
+              : ''
           } · GPS age: ${ageSec} s${stale ? ' (STALE)' : ''}`
         )
         .addTo(layerGroup);
     }
 
-    // 5. Incidents with GPS accuracy circle (never show old/inaccurate as exact!)
+    // 7. Incidents with GPS accuracy circle
     for (const inc of incidents) {
       if (inc.latitude === null || inc.longitude === null) continue;
       const level = levelsById[inc.incidentId] ?? 'D3';
@@ -322,6 +416,10 @@ export function LiveMap({
     units,
     activeUnitRoutes,
     selectedRecRoutes,
+    trafficCorridors,
+    showTrafficLayer,
+    trafficFactor,
+    weatherFactor,
     hospitals,
     closures,
     selectedRecommendation,

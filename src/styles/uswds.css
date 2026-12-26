@@ -660,6 +660,36 @@ textarea {
   outline: 1px solid #164022;
 }
 
+/* Simulated traffic corridor speed pills */
+.ll-traffic-pill {
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 2px;
+  border: 1px solid #1b1b1b;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.ll-traffic-free {
+  background: #e1f0e3;
+  color: #164022;
+  border-color: #2b7a3d;
+}
+
+.ll-traffic-mod {
+  background: #faefc2;
+  color: #4d3b05;
+  border-color: #b58900;
+}
+
+.ll-traffic-heavy {
+  background: #f7dfd7;
+  color: #7d0a04;
+  border-color: #b50909;
+}
+
 .ll-marker-unit-stale {
   background: #faefc2;
   color: #4d3b05;

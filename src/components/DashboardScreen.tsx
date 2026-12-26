@@ -12,7 +12,7 @@ import type {
   RoadClosure,
   RouteEstimate
 } from '../types/domain';
-import { LiveMap, type ActiveUnitRouteState } from './LiveMap';
+import { LiveMap, type ActiveUnitRouteState, type LoadedCorridor } from './LiveMap';
 
 type QueueFilter = 'ALL' | 'D1' | 'D2' | 'D3' | 'PENDING';
 const LEVEL_WEIGHT: Record<DispatchLevel, number> = { D1: 3, D2: 2, D3: 1 };
@@ -28,6 +28,9 @@ interface DashboardScreenProps {
     units: Record<string, RouteEstimate>;
     hospital: RouteEstimate | null;
   };
+  trafficCorridors: LoadedCorridor[];
+  showTrafficLayer: boolean;
+  onToggleTrafficLayer: () => void;
   hospitals: Hospital[];
   closures: RoadClosure[];
   selectedIncidentId: string;
@@ -55,6 +58,9 @@ export function DashboardScreen({
   units,
   activeUnitRoutes,
   selectedRecRoutes,
+  trafficCorridors,
+  showTrafficLayer,
+  onToggleTrafficLayer,
   hospitals,
   closures,
   selectedIncidentId,
@@ -341,6 +347,13 @@ export function DashboardScreen({
             >
               Step
             </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${showTrafficLayer ? 'btn-primary' : 'btn-outline'}`}
+              onClick={onToggleTrafficLayer}
+            >
+              Traffic layer: {showTrafficLayer ? 'ON' : 'OFF'}
+            </button>
             {closures.map((c) => (
               <button
                 key={c.id}
@@ -363,6 +376,10 @@ export function DashboardScreen({
           units={units}
           activeUnitRoutes={activeUnitRoutes}
           selectedRecRoutes={selectedRecRoutes}
+          trafficCorridors={trafficCorridors}
+          showTrafficLayer={showTrafficLayer}
+          trafficFactor={trafficFactor}
+          weatherFactor={weatherFactor}
           hospitals={hospitals}
           closures={closures}
           selectedRecommendation={selectedRecommendation}
@@ -372,23 +389,26 @@ export function DashboardScreen({
         <div className="map-footer-bar">
           <div className="legend-row" aria-label="Map legend">
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#b50909' }} /> D1 critical
+              <span className="legend-swatch" style={{ background: '#2e7d32' }} /> Free flow
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#e5a000' }} /> D2 urgent
+              <span className="legend-swatch" style={{ background: '#d98200' }} /> Slow traffic
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#1a4480' }} /> Available / en route
+              <span className="legend-swatch" style={{ background: '#c62828' }} /> Heavy jam
+            </span>
+            <span className="legend-item">
+              <span className="legend-swatch" style={{ background: '#b50909' }} /> D1 crash
             </span>
             <span className="legend-item">
               <span className="legend-swatch" style={{ background: '#1e602e' }} /> Transporting
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#f7dfd7', borderColor: '#b50909', borderStyle: 'dashed' }} /> Road closure
+              <span className="legend-swatch" style={{ background: '#f7dfd7', borderColor: '#b50909', borderStyle: 'dashed' }} /> Closure
             </span>
           </div>
           <span className="tabular" style={{ color: '#4a535e' }}>
-            Solid line = real road route (OSRM/ORS) · Dashed = straight-line fallback
+            Traffic colors = simulated · Solid = real OSRM road route
           </span>
         </div>
       </section>
