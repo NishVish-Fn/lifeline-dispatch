@@ -28,7 +28,27 @@ export interface RouteCandidate {
 const routeCache = new Map<string, { value: RouteEstimate; savedAt: number }>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const STORAGE_KEY = 'lifeline_route_cache_v3';
+const FETCH_TIMEOUT_MS = 5000;
+const OSRM_MIN_INTERVAL_MS = 1080;
 let lastExternalCallMs = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function makeCacheKey(
   fromLat: number,
@@ -338,7 +358,8 @@ export async function fetchRoadRoute(
   fromLng: number,
   toLat: number,
   toLng: number,
-  options: RouteOptions
+  options: RouteOptions,
+  skipInnerThrottle = false
 ): Promise<RouteEstimate> {
   if (options.routingServiceDown || options.provider === 'fallback') {
     const fb = computeRouteSync(fromLat, fromLng, toLat, toLng, options);
@@ -369,11 +390,13 @@ export async function fetchRoadRoute(
     };
   }
 
-  const now = Date.now();
-  if (now - lastExternalCallMs < 1050) {
-    return computeRouteSync(fromLat, fromLng, toLat, toLng, options);
+  if (!skipInnerThrottle) {
+    const now = Date.now();
+    if (now - lastExternalCallMs < 1050) {
+      return computeRouteSync(fromLat, fromLng, toLat, toLng, options);
+    }
   }
-  lastExternalCallMs = now;
+  lastExternalCallMs = Date.now();
 
   const orsKey =
     typeof import.meta !== 'undefined' && import.meta.env
@@ -381,13 +404,9 @@ export async function fetchRoadRoute(
       : undefined;
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3800);
-
     if (orsKey && (options.provider === 'ors' || options.provider === 'auto' || !options.provider)) {
-      const resp = await fetch('https://api.openrouteservice.org/v2/directions/driving-car/geojson', {
+      const resp = await fetchJsonWithTimeout('https://api.openrouteservice.org/v2/directions/driving-car/geojson', {
         method: 'POST',
-        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: orsKey
@@ -400,7 +419,6 @@ export async function fetchRoadRoute(
           alternative_routes: { target_count: 2 }
         })
       });
-      clearTimeout(timer);
       if (resp.ok) {
         const data = (await resp.json()) as {
           features?: Array<{
@@ -423,8 +441,7 @@ export async function fetchRoadRoute(
       }
     } else {
       const url = `https://router.project-osrm.org/route/v1/driving/${fromLng},${fromLat};${toLng},${toLat}?overview=full&geometries=geojson&alternatives=3`;
-      const resp = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
+      const resp = await fetchJsonWithTimeout(url);
       if (resp.ok) {
         const data = (await resp.json()) as {
           routes?: Array<{
@@ -440,12 +457,17 @@ export async function fetchRoadRoute(
           coordinates: r.geometry.coordinates.map(([lng, lat]) => [lat, lng])
         }));
 
-        // If any candidate hits a closure or heavy traffic and we only got 1 route, synthesize perpendicular bypasses via OSRM
-        const bestInitial = candidates.length > 0 ? selectOptimalConditionRoute(candidates, { ...options, previousRoute: null }) : null;
+        // If every candidate hits a closure (or we only got 1 long route), probe BOTH perpendicular bypasses via OSRM
+        const bestInitial =
+          candidates.length > 0
+            ? selectOptimalConditionRoute(candidates, { ...options, previousRoute: null })
+            : null;
+        const allBlocked =
+          candidates.length > 0 &&
+          candidates.every((c) => polylineHitsClosure(c.coordinates, options.closures) !== null);
         const needBypassSearch =
           candidates.length > 0 &&
-          (candidates.every((c) => polylineHitsClosure(c.coordinates, options.closures) !== null) ||
-            (candidates.length === 1 && (bestInitial?.etaMinutes ?? 0) > 4.0));
+          (allBlocked || (candidates.length === 1 && (bestInitial?.etaMinutes ?? 0) > 4.0));
 
         if (needBypassSearch) {
           const hitClosure = polylineHitsClosure(candidates[0].coordinates, options.closures);
@@ -455,15 +477,18 @@ export async function fetchRoadRoute(
           const dLng = toLng - fromLng;
           const len = Math.max(1e-6, Math.hypot(dLat, dLng));
           const offsetDeg = hitClosure ? (hitClosure.radiusMeters + 480) / 111320 : 0.0055;
-          const sideSigns = hitClosure ? [1] : [1, -1];
+          const sideSigns: Array<1 | -1> = [1, -1];
 
           for (const sign of sideSigns) {
             const viaLat = pivotLat + sign * (-dLng / len) * offsetDeg;
             const viaLng = pivotLng + sign * (dLat / len) * offsetDeg;
             const detourUrl = `https://router.project-osrm.org/route/v1/driving/${fromLng},${fromLat};${viaLng.toFixed(5)},${viaLat.toFixed(5)};${toLng},${toLat}?overview=full&geometries=geojson`;
             try {
+              // Respect OSRM public demo 1 req/s rate policy between bypass probes
+              const waitMs = Math.max(0, OSRM_MIN_INTERVAL_MS - (Date.now() - lastExternalCallMs));
+              if (waitMs > 0) await sleep(waitMs);
               lastExternalCallMs = Date.now();
-              const dResp = await fetch(detourUrl);
+              const dResp = await fetchJsonWithTimeout(detourUrl, {}, 4200);
               if (dResp.ok) {
                 const dData = (await dResp.json()) as {
                   routes?: Array<{
@@ -474,16 +499,21 @@ export async function fetchRoadRoute(
                 };
                 const dRoute = dData.routes?.[0];
                 if (dRoute) {
-                  candidates.push({
+                  const candidate: RouteCandidate = {
                     distanceKm: dRoute.distance / 1000,
                     baseDurationMin: dRoute.duration / 60,
                     source: 'osrm',
                     coordinates: dRoute.geometry.coordinates.map(([lng, lat]) => [lat, lng])
-                  });
+                  };
+                  candidates.push(candidate);
+                  // If we already cleared a blocking closure, stop early to save requests
+                  if (allBlocked && polylineHitsClosure(candidate.coordinates, options.closures) === null) {
+                    break;
+                  }
                 }
               }
             } catch {
-              // Keep existing candidates if bypass query fails
+              // Keep existing candidates if bypass query fails or times out
             }
           }
         }
@@ -518,9 +548,9 @@ async function drainQueue(): Promise<void> {
     while (pendingTasks.length > 0) {
       const highIdx = pendingTasks.findIndex((t) => t.priority === 'high');
       const task = pendingTasks.splice(highIdx >= 0 ? highIdx : 0, 1)[0];
-      const waitMs = Math.max(0, 1080 - (Date.now() - lastExternalCallMs));
+      const waitMs = Math.max(0, OSRM_MIN_INTERVAL_MS - (Date.now() - lastExternalCallMs));
       if (waitMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        await sleep(waitMs);
       }
       await task.run();
     }
@@ -569,7 +599,7 @@ export function fetchRoadRouteQueued(
       priority: options.priority ?? 'normal',
       run: async () => {
         try {
-          const result = await fetchRoadRoute(fromLat, fromLng, toLat, toLng, options);
+          const result = await fetchRoadRoute(fromLat, fromLng, toLat, toLng, options, true);
           resolve(result);
         } catch (err) {
           reject(err);
