@@ -1,6 +1,11 @@
 import { useMemo, useState, type KeyboardEvent } from 'react';
 import { evaluateLocationTrust, formatAge, formatTimerMMSS, isWithinServiceArea } from '../lib/geo';
 import { buildSingleIncidentRecommendation } from '../lib/recommend';
+import {
+  predictIncidentWithML,
+  scoreUnitWithML,
+  type TrainedDispatchMLModel
+} from '../lib/mlDispatchModel';
 import type { TriageResult } from '../lib/triage';
 import type {
   AppIncident,
@@ -49,6 +54,10 @@ interface DashboardScreenProps {
   onConfirmDispatch: (incidentId: string) => void;
   onOverrideDispatch: (incidentId: string, unitId: string, reasonCode: string, note: string) => void;
   onConfirmSafe: (incidentId: string) => void;
+  mlModel: TrainedDispatchMLModel;
+  autoDispatchDemo: boolean;
+  onToggleAutoDispatch: (enabled: boolean) => void;
+  onRunMlAutoDispatchNow: () => void;
   nowMs: number;
 }
 
@@ -81,6 +90,10 @@ export function DashboardScreen({
   onConfirmDispatch,
   onOverrideDispatch,
   onConfirmSafe,
+  mlModel,
+  autoDispatchDemo,
+  onToggleAutoDispatch,
+  onRunMlAutoDispatchNow,
   nowMs
 }: DashboardScreenProps) {
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('ALL');
@@ -151,6 +164,13 @@ export function DashboardScreen({
     !isWithinServiceArea(selectedIncident.latitude, selectedIncident.longitude);
 
   const waitSecondsSelected = Math.max(0, Math.round((nowMs - selectedIncident.eventTimestamp) / 1000));
+  const mlPredSelected = predictIncidentWithML(
+    mlModel,
+    selectedIncident,
+    selectedState.triageAnswers,
+    selectedState.hazards,
+    waitSecondsSelected / 60
+  );
 
   const levelBadgeClass = (level: DispatchLevel, isPending: boolean) => {
     if (isPending) return 'badge badge-amber';
@@ -532,6 +552,26 @@ export function DashboardScreen({
             </p>
           </div>
 
+          {/* K-Fold CV ML Assessment */}
+          <div className="detail-section">
+            <h3 className="detail-section-title">
+              ML model prediction ({mlModel.cv.k}-fold CV · {(mlModel.cv.meanAccuracy * 100).toFixed(1)}% acc)
+            </h3>
+            <div className="rec-item" style={{ marginBottom: 0 }}>
+              <div className="rec-item-head">
+                <span className="rec-unit-name">
+                  Softmax output: {mlPredSelected.predictedLevel} ({(mlPredSelected.confidence * 100).toFixed(0)}% conf)
+                </span>
+                <span className="badge badge-navy tabular">
+                  D1 {(mlPredSelected.probabilities.D1 * 100).toFixed(0)}% · D2 {(mlPredSelected.probabilities.D2 * 100).toFixed(0)}% · D3 {(mlPredSelected.probabilities.D3 * 100).toFixed(0)}%
+                </span>
+              </div>
+              <div className="rec-role">
+                Top drivers: {mlPredSelected.topDrivers.join(', ')}
+              </div>
+            </div>
+          </div>
+
           <div className="detail-section">
             <h3 className="detail-section-title">Recommended units (&quot;why this unit&quot;)</h3>
             {selectedRecommendation.unmetNeeds.map((need, idx) => (
@@ -555,18 +595,39 @@ export function DashboardScreen({
                     : 'No available fresh units left for auto-recommendation.'}
               </p>
             ) : (
-              selectedRecommendation.units.map((uRec) => (
-                <div key={uRec.unit.unitId} className="rec-item">
-                  <div className="rec-item-head">
-                    <span className="rec-unit-name">{uRec.unit.callSign}</span>
-                    <span className="badge badge-navy tabular">ETA {uRec.route.etaMinutes.toFixed(1)} min</span>
+              selectedRecommendation.units.map((uRec) => {
+                const sameZoneCount = units.filter(
+                  (o) =>
+                    o.status === 'available' &&
+                    o.homeZone === uRec.unit.homeZone &&
+                    o.type === uRec.unit.type &&
+                    o.unitId !== uRec.unit.unitId
+                ).length;
+                const mlUnit = scoreUnitWithML(
+                  mlModel,
+                  uRec.unit,
+                  selectedTriage.level,
+                  uRec.route,
+                  sameZoneCount,
+                  Boolean(uRec.route.note?.includes('Detour')),
+                  nowMs
+                );
+                return (
+                  <div key={uRec.unit.unitId} className="rec-item">
+                    <div className="rec-item-head">
+                      <span className="rec-unit-name">{uRec.unit.callSign}</span>
+                      <div className="action-row" style={{ gap: 4 }}>
+                        <span className="badge badge-green tabular">ML {mlUnit.suitabilityScore}/100</span>
+                        <span className="badge badge-navy tabular">ETA {uRec.route.etaMinutes.toFixed(1)} min</span>
+                      </div>
+                    </div>
+                    <div className="rec-role">{uRec.roleLabel} · {uRec.unit.homeZone}</div>
+                    <ul className="rec-reasons">
+                      {uRec.reasons.map((r, i) => <li key={i}>{r}</li>)}
+                    </ul>
                   </div>
-                  <div className="rec-role">{uRec.roleLabel} · {uRec.unit.homeZone}</div>
-                  <ul className="rec-reasons">
-                    {uRec.reasons.map((r, i) => <li key={i}>{r}</li>)}
-                  </ul>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -633,6 +694,24 @@ export function DashboardScreen({
               >
                 Confirm and dispatch recommended
               </button>
+
+              <div className="action-row">
+                <button
+                  type="button"
+                  className={`btn btn-sm ${autoDispatchDemo ? 'btn-primary' : 'btn-outline'}`}
+                  style={{ flex: 1 }}
+                  onClick={() => onToggleAutoDispatch(!autoDispatchDemo)}
+                >
+                  {autoDispatchDemo ? 'ML Auto-dispatch: ON (pause)' : 'Enable ML Auto-dispatch (Demo)'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={onRunMlAutoDispatchNow}
+                >
+                  Run ML pass once
+                </button>
+              </div>
 
               <div className="action-row">
                 <button

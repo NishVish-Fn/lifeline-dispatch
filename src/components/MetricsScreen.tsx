@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { runComparisonBenchmark, type BenchmarkSummary } from '../lib/benchmark';
+import type { TrainedDispatchMLModel } from '../lib/mlDispatchModel';
 import type { AppIncident, AuditLogEntry, DispatchUnit, Hospital, IncidentDispatchState } from '../types/domain';
 
 interface MetricsScreenProps {
@@ -8,6 +9,10 @@ interface MetricsScreenProps {
   units: DispatchUnit[];
   hospitals: Hospital[];
   auditLog: AuditLogEntry[];
+  mlModel: TrainedDispatchMLModel;
+  onRetrainMlModel: (k: number) => void;
+  autoDispatchDemo: boolean;
+  onToggleAutoDispatch: (enabled: boolean) => void;
 }
 
 export function MetricsScreen({
@@ -15,10 +20,15 @@ export function MetricsScreen({
   dispatchStates,
   units,
   hospitals,
-  auditLog
+  auditLog,
+  mlModel,
+  onRetrainMlModel,
+  autoDispatchDemo,
+  onToggleAutoDispatch
 }: MetricsScreenProps) {
   const [trials, setTrials] = useState(25);
   const [seed, setSeed] = useState(2026);
+  const [kFolds, setKFolds] = useState(mlModel.cv.k);
   const [summary, setSummary] = useState<BenchmarkSummary>(() => runComparisonBenchmark(25, 2026));
 
   const confirmedDispatches = Object.values(dispatchStates).filter((d) => d.confirmedAt);
@@ -65,6 +75,137 @@ export function MetricsScreen({
           <div className="kpi-box-sub">Append-only decision record</div>
         </div>
       </div>
+
+      {/* K-Fold Cross-Validation ML Model Evaluation */}
+      <section className="panel-card">
+        <div className="panel-card-head">
+          <h2>ML dispatch &amp; triage model — Stratified {mlModel.cv.k}-Fold Cross-Validation</h2>
+          <div className="action-row">
+            <label style={{ fontSize: 12 }}>
+              Folds (k):{' '}
+              <select
+                className="select-inline"
+                value={kFolds}
+                onChange={(e) => setKFolds(Number(e.target.value))}
+              >
+                <option value={3}>3 folds</option>
+                <option value={5}>5 folds</option>
+                <option value={10}>10 folds</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onRetrainMlModel(kFolds)}
+            >
+              Train &amp; cross-validate
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${autoDispatchDemo ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => onToggleAutoDispatch(!autoDispatchDemo)}
+            >
+              {autoDispatchDemo ? 'ML Auto-dispatch: ON' : 'Apply via Auto-dispatch (Demo)'}
+            </button>
+          </div>
+        </div>
+        <div className="panel-card-body">
+          <div className="alert-box alert-box-navy">
+            <strong>Model architecture:</strong> L2-regularized Softmax Logistic Regression (triage D1/D2/D3) + Ridge Regression unit suitability scorer (`0–100`), fitted strictly inside each training fold with zero validation leakage across <strong>{mlModel.cv.totalSamples}</strong> simulated Bengaluru dispatch samples. Safety floor: clinical &amp; HELP triggers are never downgraded.
+          </div>
+
+          <div className="kpi-grid" style={{ marginBottom: 12 }}>
+            <div className="kpi-box">
+              <div className="kpi-box-label">CV Mean Accuracy</div>
+              <div className="kpi-box-val tabular">{(mlModel.cv.meanAccuracy * 100).toFixed(1)}%</div>
+              <div className="kpi-box-sub">±{(mlModel.cv.stdAccuracy * 100).toFixed(1)}% std across {mlModel.cv.k} folds</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-box-label">CV Macro-F1</div>
+              <div className="kpi-box-val tabular">{mlModel.cv.meanMacroF1.toFixed(3)}</div>
+              <div className="kpi-box-sub">Balanced across D1 / D2 / D3</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-box-label">D1 Safety Recall</div>
+              <div className="kpi-box-val tabular">{(mlModel.cv.meanD1Recall * 100).toFixed(1)}%</div>
+              <div className="kpi-box-sub">Held-out critical crash sensitivity</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-box-label">Mean Log-Loss</div>
+              <div className="kpi-box-val tabular">{mlModel.cv.meanLogLoss.toFixed(3)}</div>
+              <div className="kpi-box-sub">Probability calibration</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-box-label">Unit Scorer RMSE</div>
+              <div className="kpi-box-val tabular">±{mlModel.cv.meanSuitabilityRmse}</div>
+              <div className="kpi-box-sub">0–100 suitability points</div>
+            </div>
+          </div>
+
+          <div className="form-grid" style={{ gridTemplateColumns: '2fr 1fr', gap: 12 }}>
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Fold</th>
+                    <th>Train / Val</th>
+                    <th>Accuracy</th>
+                    <th>Macro-F1</th>
+                    <th>D1 Recall</th>
+                    <th>Log-Loss</th>
+                    <th>Unit RMSE</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {mlModel.cv.folds.map((f) => (
+                    <tr key={f.fold}>
+                      <td className="tabular"><strong>Fold {f.fold}</strong></td>
+                      <td className="tabular">{f.trainSize} / {f.valSize}</td>
+                      <td className="tabular">{(f.accuracy * 100).toFixed(1)}%</td>
+                      <td className="tabular">{f.macroF1.toFixed(3)}</td>
+                      <td className="tabular">{(f.d1Recall * 100).toFixed(1)}%</td>
+                      <td className="tabular">{f.logLoss.toFixed(3)}</td>
+                      <td className="tabular">±{f.suitabilityRmse}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Actual \ Pred</th>
+                    <th>D1</th>
+                    <th>D2</th>
+                    <th>D3</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(['D1', 'D2', 'D3'] as const).map((cls, r) => (
+                    <tr key={cls}>
+                      <td><strong>{cls}</strong></td>
+                      {mlModel.cv.confusionMatrix[r].map((val, c) => (
+                        <td
+                          key={c}
+                          className="tabular"
+                          style={{
+                            fontWeight: r === c ? 700 : 400,
+                            background: r === c ? '#e1f0e3' : val > 0 ? '#fcf0ec' : undefined
+                          }}
+                        >
+                          {val}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Honest Benchmark Comparison */}
       <section className="panel-card">

@@ -73,7 +73,8 @@ function buildVehicleIconHtml(
   unit: DispatchUnit,
   headingDeg: number,
   stale: boolean,
-  trafficStatus?: TrafficLevel
+  trafficStatus?: TrafficLevel,
+  speedKmh?: number
 ): string {
   const isAmb = unit.type === 'AMBULANCE_ALS' || unit.type === 'AMBULANCE_BLS';
   const isPol = unit.type === 'POLICE';
@@ -105,13 +106,12 @@ function buildVehicleIconHtml(
       ? `<circle cx="16" cy="14" r="2.6" fill="${accentColor}"/>`
       : `<polygon points="16,9 20,17 12,17" fill="${accentColor}"/>`;
 
+  const spd = speedKmh !== undefined && speedKmh > 0 ? ` ${Math.round(speedKmh)}km/h` : '';
   const stateTag =
     unit.status === 'transporting'
-      ? 'TX'
+      ? `TX${spd}`
       : unit.status === 'en_route'
-        ? trafficStatus === 'severe' || trafficStatus === 'heavy'
-          ? 'JAM'
-          : 'EN'
+        ? `${trafficStatus === 'severe' || trafficStatus === 'heavy' ? 'JAM' : 'EN'}${spd}`
         : unit.status === 'on_scene'
           ? 'OS'
           : '';
@@ -417,13 +417,14 @@ export function LiveMap({
       const stale = ageSec > FRESH_LOCATION_MAX_SECONDS;
       const active = activeUnitRoutes[u.unitId];
       const heading = active?.headingDeg ?? 0;
-      const iconKey = `${u.type}|${u.status}|${stale}|${active?.trafficStatus ?? 'none'}`;
+      const speedBucket = active ? Math.round(active.speedKmh / 3) * 3 : 0;
+      const iconKey = `${u.type}|${u.status}|${stale}|${active?.trafficStatus ?? 'none'}|${speedBucket}`;
       const existing = unitMarkersRef.current.get(u.unitId);
 
       if (!existing) {
         const icon = L.divIcon({
           className: '',
-          html: buildVehicleIconHtml(u, heading, stale, active?.trafficStatus),
+          html: buildVehicleIconHtml(u, heading, stale, active?.trafficStatus, active?.speedKmh),
           iconSize: [32, 32],
           iconAnchor: [16, 16]
         });
@@ -454,7 +455,13 @@ export function LiveMap({
           existing.marker.setIcon(
             L.divIcon({
               className: '',
-              html: buildVehicleIconHtml(u, existing.curHeading, stale, active?.trafficStatus),
+              html: buildVehicleIconHtml(
+                u,
+                existing.curHeading,
+                stale,
+                active?.trafficStatus,
+                active?.speedKmh
+              ),
               iconSize: [32, 32],
               iconAnchor: [16, 16]
             })

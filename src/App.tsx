@@ -8,6 +8,11 @@ import {
   type PreArrivalOffer
 } from './lib/hospitalWorkflow';
 import { assignSimultaneousIncidents, type HungarianAssignment } from './lib/hungarian';
+import {
+  planMlAutoDispatch,
+  trainDispatchModelWithKFoldCV,
+  type TrainedDispatchMLModel
+} from './lib/mlDispatchModel';
 import { buildSingleIncidentRecommendation } from './lib/recommend';
 import { fetchRoadRouteQueued } from './lib/routing';
 import type { SimulationScenario } from './lib/scenarios';
@@ -82,6 +87,7 @@ export function App() {
   const onSceneTicksRef = useRef<Record<string, number>>({});
 
   const [selectedIncidentId, setSelectedIncidentId] = useState<string>('INC-2612-014');
+  const [mlModel, setMlModel] = useState<TrainedDispatchMLModel>(() => trainDispatchModelWithKFoldCV(5, 300));
   const [hungarianPlan, setHungarianPlan] = useState<HungarianAssignment[]>([]);
   const [preArrivalOffers, setPreArrivalOffers] = useState<PreArrivalOffer[]>([]);
   const [recentReportsByUser, setRecentReportsByUser] = useState<Record<string, number[]>>({});
@@ -610,6 +616,106 @@ export function App() {
     setToast(`Marked ${incidentId} safe; released assigned units and reserved bed.`);
   };
 
+  // Executes atomic ML-driven auto-dispatch pass across awaiting incidents
+  const runMlAutoDispatchPass = () => {
+    const now = Date.now();
+    const decisions = planMlAutoDispatch(
+      mlModel,
+      incidentsRef.current,
+      dispatchStatesRef.current,
+      unitsRef.current,
+      hospitalsRef.current,
+      closuresRef.current,
+      now,
+      trafficFactor,
+      weatherFactor
+    );
+
+    let snap = {
+      units: unitsRef.current,
+      hospitals: hospitalsRef.current,
+      dispatchStates: dispatchStatesRef.current,
+      auditLog,
+      processedKeys
+    };
+    let dispatchedCount = 0;
+    const skippedNotes: string[] = [];
+
+    for (const d of decisions) {
+      if (d.action === 'SKIP') {
+        skippedNotes.push(`${d.incidentId}: ${d.reason}`);
+        continue;
+      }
+      const ds = snap.dispatchStates[d.incidentId];
+      if (!ds) continue;
+      const res = txAssignUnitsAndReserveBeds(snap, {
+        idempotencyKey: `ml-auto-${d.incidentId}-${d.unitIds.join('_')}-v${ds.version}`,
+        incidentId: d.incidentId,
+        unitIds: d.unitIds,
+        expectedVersion: ds.version,
+        hospitalReservations: d.hospitalId ? [{ hospitalId: d.hospitalId, beds: 1 }] : [],
+        actorName: `ML Auto-Dispatch (${mlModel.cv.k}-fold CV)`,
+        actorRole: 'dispatcher',
+        reason: d.reason,
+        nowMs: now
+      });
+      if (res.ok && !res.idempotentReplay) {
+        snap = res.next;
+        dispatchedCount++;
+      }
+    }
+
+    if (dispatchedCount > 0) {
+      setUnits(snap.units);
+      setHospitals(snap.hospitals);
+      setDispatchStates(snap.dispatchStates);
+      setAuditLog(snap.auditLog);
+      setProcessedKeys(snap.processedKeys);
+      setToast(
+        `ML Auto-Dispatch assigned ${dispatchedCount} incident(s) using ${mlModel.cv.k}-fold CV model (${(mlModel.cv.meanAccuracy * 100).toFixed(1)}% acc).`
+      );
+    } else if (skippedNotes.length > 0) {
+      setToast(`ML Auto-Dispatch: 0 dispatched (${skippedNotes.length} skipped by safety guards).`);
+    }
+  };
+
+  // Automatically trigger ML auto-dispatch whenever enabled or when new awaiting incidents / free units appear while ON
+  useEffect(() => {
+    if (!autoDispatchDemo) return;
+    runMlAutoDispatchPass();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoDispatchDemo, incidents.length, units.filter((u) => u.status === 'available').length]);
+
+  const handleToggleAutoDispatch = (enabled: boolean) => {
+    setAutoDispatchDemo(enabled);
+    appendAudit(
+      'AUTO_DISPATCH_TOGGLED',
+      null,
+      { enabled, modelAccuracy: mlModel.cv.meanAccuracy, kFolds: mlModel.cv.k },
+      enabled
+        ? `ML Auto-dispatch demo enabled (${mlModel.cv.k}-fold CV model, ${(mlModel.cv.meanAccuracy * 100).toFixed(1)}% acc).`
+        : 'ML Auto-dispatch disabled; returned to human confirmation.'
+    );
+  };
+
+  const handleRetrainMlModel = (k: number) => {
+    const trained = trainDispatchModelWithKFoldCV(k, 300);
+    setMlModel(trained);
+    appendAudit(
+      'ML_MODEL_RETRAINED',
+      null,
+      {
+        k,
+        meanAccuracy: trained.cv.meanAccuracy,
+        meanMacroF1: trained.cv.meanMacroF1,
+        meanD1Recall: trained.cv.meanD1Recall,
+        meanSuitabilityRmse: trained.cv.meanSuitabilityRmse
+      },
+      `Trained and cross-validated dispatch ML model with k=${k} folds (${(trained.cv.meanAccuracy * 100).toFixed(1)}% acc).`
+    );
+    setToast(`Retrained ML model (${k}-fold CV: ${(trained.cv.meanAccuracy * 100).toFixed(1)}% accuracy).`);
+  };
+
   const handleRunHungarian = () => {
     const jobs = incidents
       .filter((inc) => dispatchStates[inc.incidentId]?.status === 'AWAITING_CONFIRMATION')
@@ -938,17 +1044,9 @@ export function App() {
               <input
                 type="checkbox"
                 checked={autoDispatchDemo}
-                onChange={(e) => {
-                  setAutoDispatchDemo(e.target.checked);
-                  appendAudit(
-                    'AUTO_DISPATCH_TOGGLED',
-                    null,
-                    { enabled: e.target.checked },
-                    e.target.checked ? 'Demo auto-dispatch enabled.' : 'Demo auto-dispatch disabled.'
-                  );
-                }}
+                onChange={(e) => handleToggleAutoDispatch(e.target.checked)}
               />
-              <span>Auto-dispatch demo: {autoDispatchDemo ? 'ON' : 'OFF'}</span>
+              <span>ML Auto-dispatch: {autoDispatchDemo ? 'ON' : 'OFF'}</span>
             </label>
           )}
           {sessionUser ? (
@@ -1055,6 +1153,10 @@ export function App() {
           onConfirmDispatch={handleConfirmDispatch}
           onOverrideDispatch={handleOverrideDispatch}
           onConfirmSafe={handleConfirmSafe}
+          mlModel={mlModel}
+          autoDispatchDemo={autoDispatchDemo}
+          onToggleAutoDispatch={handleToggleAutoDispatch}
+          onRunMlAutoDispatchNow={runMlAutoDispatchPass}
           nowMs={nowMs}
         />
       ) : activeNav === 'Queue' ? (
@@ -1127,6 +1229,10 @@ export function App() {
           units={units}
           hospitals={hospitals}
           auditLog={auditLog}
+          mlModel={mlModel}
+          onRetrainMlModel={handleRetrainMlModel}
+          autoDispatchDemo={autoDispatchDemo}
+          onToggleAutoDispatch={handleToggleAutoDispatch}
         />
       ) : (
         <ResponderView
