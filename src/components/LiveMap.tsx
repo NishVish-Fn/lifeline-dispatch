@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import 'maplibre-gl/dist/maplibre-gl.css';
-import '@maplibre/maplibre-gl-leaflet';
 import {
   resolveCorridorTraffic,
   type TrafficCorridorDef,
@@ -68,11 +66,7 @@ interface LiveMapProps {
   nowMs: number;
 }
 
-const BENGALURU_CENTER: [number, number] = [12.952, 77.624];
-const OPENFREEMAP_STYLES = {
-  positron: 'https://tiles.openfreemap.org/styles/positron',
-  liberty: 'https://tiles.openfreemap.org/styles/liberty'
-} as const;
+const BENGALURU_CENTER: [number, number] = [12.954, 77.626];
 
 function shortestAngleDelta(fromDeg: number, toDeg: number): number {
   return ((toDeg - fromDeg + 540) % 360) - 180;
@@ -174,11 +168,11 @@ export function LiveMap({
   selectedRecommendation,
   nowMs
 }: LiveMapProps) {
-  const [baseStyle, setBaseStyle] = useState<'positron' | 'liberty' | 'raster'>('positron');
+  const [baseStyle, setBaseStyle] = useState<'clean' | 'hot' | 'osm'>('clean');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const baseLayerRef = useRef<L.Layer | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
 
   const staticCorridorGroupRef = useRef<L.LayerGroup | null>(null);
   const routeGroupRef = useRef<L.LayerGroup | null>(null);
@@ -215,13 +209,13 @@ export function LiveMap({
     >
   >(new Map());
 
-  // 1. Initialize Leaflet map once
+  // 1. Initialize Leaflet map once at integer zoom (crisp native PNG tiles, zero blank WebGL canvas)
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
     const map = L.map(containerRef.current, {
       center: BENGALURU_CENTER,
-      zoom: 13.5,
+      zoom: 13,
       zoomControl: true,
       preferCanvas: true
     });
@@ -241,41 +235,33 @@ export function LiveMap({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
-      baseLayerRef.current = null;
+      tileLayerRef.current = null;
       unitMarkersRef.current.clear();
     };
   }, []);
 
-  // 2. Manage vector OpenFreeMap basemap layer (clean Apple/Google-Maps street aesthetic) with raster OSM fallback
+  // 2. Reliable native OpenStreetMap tile layer switcher
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
-    if (baseLayerRef.current) {
-      map.removeLayer(baseLayerRef.current);
-      baseLayerRef.current = null;
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+      tileLayerRef.current = null;
     }
 
-    if (baseStyle !== 'raster') {
-      try {
-        const gl = L.maplibreGL({
-          style: OPENFREEMAP_STYLES[baseStyle],
-          interactive: false
-        });
-        gl.addTo(map);
-        baseLayerRef.current = gl;
-        return;
-      } catch {
-        // Fall through cleanly if WebGL is disabled
-      }
-    }
+    const url =
+      baseStyle === 'hot'
+        ? 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png'
+        : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
-    const raster = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    const layer = L.tileLayer(url, {
       maxZoom: 19,
+      subdomains: baseStyle === 'hot' ? 'abc' : '',
       attribution: '&copy; OpenStreetMap contributors'
     });
-    raster.addTo(map);
-    baseLayerRef.current = raster;
+    layer.addTo(map);
+    tileLayerRef.current = layer;
   }, [baseStyle]);
 
   // 3. Crisp thin road traffic ribbons (strictly real road geometry, never straight-line diagonal slashes)
@@ -631,30 +617,30 @@ export function LiveMap({
     <div style={{ position: 'relative', flex: 1, display: 'flex', minHeight: 0 }}>
       <div
         ref={containerRef}
-        className="map-canvas"
+        className={`map-canvas ${baseStyle === 'clean' ? 'map-clean-tiles' : ''}`}
         aria-label="Bengaluru live dispatch and traffic simulation map"
       />
       <div className="map-style-switch">
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'positron' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('positron')}
+          className={`btn btn-sm ${baseStyle === 'clean' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('clean')}
         >
-          Vector Clean
+          Clean Map
         </button>
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'liberty' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('liberty')}
+          className={`btn btn-sm ${baseStyle === 'hot' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('hot')}
         >
-          Streets
+          Street HOT
         </button>
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'raster' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('raster')}
+          className={`btn btn-sm ${baseStyle === 'osm' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('osm')}
         >
-          OSM Classic
+          Standard
         </button>
       </div>
     </div>
