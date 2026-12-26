@@ -1,11 +1,7 @@
 import { useMemo, useState, type KeyboardEvent } from 'react';
 import { evaluateLocationTrust, formatAge, formatTimerMMSS, isWithinServiceArea } from '../lib/geo';
 import { buildSingleIncidentRecommendation } from '../lib/recommend';
-import {
-  predictIncidentWithML,
-  scoreUnitWithML,
-  type TrainedDispatchMLModel
-} from '../lib/mlDispatchModel';
+import type { TrainedDispatchMLModel } from '../lib/mlDispatchModel';
 import type { TriageResult } from '../lib/triage';
 import type {
   AppIncident,
@@ -55,7 +51,7 @@ interface DashboardScreenProps {
   onConfirmDispatch: (incidentId: string) => void;
   onOverrideDispatch: (incidentId: string, unitId: string, reasonCode: string, note: string) => void;
   onConfirmSafe: (incidentId: string) => void;
-  mlModel: TrainedDispatchMLModel;
+  mlModel?: TrainedDispatchMLModel;
   autoDispatchDemo: boolean;
   onToggleAutoDispatch: (enabled: boolean) => void;
   onRunMlAutoDispatchNow: () => void;
@@ -93,7 +89,7 @@ export function DashboardScreen({
   onConfirmDispatch,
   onOverrideDispatch,
   onConfirmSafe,
-  mlModel,
+  mlModel: _mlModel,
   autoDispatchDemo,
   onToggleAutoDispatch,
   onRunMlAutoDispatchNow,
@@ -173,13 +169,6 @@ export function DashboardScreen({
     (u) =>
       u.activeIncidentId &&
       (u.status === 'assigned' || u.status === 'en_route' || u.status === 'on_scene' || u.status === 'transporting')
-  );
-  const mlPredSelected = predictIncidentWithML(
-    mlModel,
-    selectedIncident,
-    selectedState.triageAnswers,
-    selectedState.hazards,
-    waitSecondsSelected / 60
   );
 
   const levelBadgeClass = (level: DispatchLevel, isPending: boolean) => {
@@ -507,13 +496,9 @@ export function DashboardScreen({
 
         <div className="pane-scroll">
           <div className="detail-section">
-            <div className="alert-box alert-box-amber">
-              <strong>Sensor alert notice:</strong> Automated detection indicates a suspected accident, not proof of injury. Human dispatcher confirms all dispatches.
-            </div>
-
             {outsideArea && (
               <div className="alert-box alert-box-red" role="alert">
-                <strong>Outside service area:</strong> Coordinates fall outside the Bengaluru service area. Handle manually.
+                <strong>Outside service area:</strong> Handle manually.
               </div>
             )}
 
@@ -521,67 +506,54 @@ export function DashboardScreen({
               selectedState.status === 'AWAITING_CONFIRMATION' &&
               waitSecondsSelected >= 30 && (
                 <div className="alert-box alert-box-red" role="alert">
-                  <strong>30 s D1 escalation:</strong> No confirmation in 30 s ({formatTimerMMSS(waitSecondsSelected)} elapsed). Backup dispatcher alerted (simulated).
+                  <strong>30 s D1 escalation:</strong> Unconfirmed for {formatTimerMMSS(waitSecondsSelected)}.
                 </div>
               )}
 
             {(selectedState.potentialDuplicateIds?.length ?? 0) > 0 && !selectedState.duplicateOf && (
               <div className="alert-box alert-box-amber">
-                <strong>Possible duplicate report:</strong> Within 100 m &amp; 2 min of {selectedState.potentialDuplicateIds!.join(', ')}. Confirm merge on Queue tab.
+                <strong>Possible duplicate:</strong> Near {selectedState.potentialDuplicateIds!.join(', ')}. Review in Queue.
+              </div>
+            )}
+
+            {selectedLocationTrust.status === 'missing' && (
+              <div className="alert-box alert-box-red">
+                <strong>No location available.</strong> {selectedLocationTrust.warning}
               </div>
             )}
 
             <div className="kv-grid">
-              <span className="kv-key">Reporter</span>
+              <span className="kv-key">Caller</span>
               <span className="kv-val">{selectedIncident.displayName}</span>
-              <span className="kv-key">App state</span>
-              <span className="kv-val">{selectedIncident.state} · {selectedIncident.userResponse}</span>
-              <span className="kv-key">Sensor score</span>
-              <span className="kv-val tabular">{selectedIncident.score} / 100 ({selectedIncident.priority})</span>
-              <span className="kv-key">Wait elapsed</span>
-              <span className="kv-val tabular">{formatTimerMMSS(waitSecondsSelected)}</span>
-              <span className="kv-key">Dispatch status</span>
-              <span className="kv-val">{statusLabel(selectedState.status)}</span>
-              <span className="kv-key">Delivery status</span>
-              <span className="kv-val">{selectedIncident.deliveryStatus}</span>
+              <span className="kv-key">Status</span>
+              <span className="kv-val">
+                {statusLabel(selectedState.status)} · Wait {formatTimerMMSS(waitSecondsSelected)}
+              </span>
+              {selectedLocationTrust.status !== 'missing' && (
+                <>
+                  <span className="kv-key">Location</span>
+                  <span className="kv-val tabular">
+                    {selectedIncident.latitude!.toFixed(4)}, {selectedIncident.longitude!.toFixed(4)}
+                  </span>
+                  <span className="kv-key">GPS trust</span>
+                  <span className="kv-val tabular">
+                    <span className={`badge ${selectedLocationTrust.status === 'fresh' ? 'badge-green' : 'badge-amber'}`}>
+                      ±{Math.round(selectedLocationTrust.accuracyMeters ?? 0)} m · {formatAge(selectedLocationTrust.ageSeconds ?? 0)} ago
+                    </span>
+                  </span>
+                </>
+              )}
+              {selectedState.assignedUnitIds.length > 0 && (
+                <>
+                  <span className="kv-key">Assigned</span>
+                  <span className="kv-val">{selectedState.assignedUnitIds.join(', ')}</span>
+                </>
+              )}
             </div>
           </div>
 
           <div className="detail-section">
-            <h3 className="detail-section-title">Location accuracy and age</h3>
-            {selectedLocationTrust.status === 'missing' ? (
-              <div className="alert-box alert-box-red">
-                <strong>No location available.</strong> {selectedLocationTrust.warning}
-              </div>
-            ) : (
-              <>
-                <div className="kv-grid">
-                  <span className="kv-key">Coordinates</span>
-                  <span className="kv-val tabular">
-                    {selectedIncident.latitude!.toFixed(5)}, {selectedIncident.longitude!.toFixed(5)}
-                  </span>
-                  <span className="kv-key">Accuracy radius</span>
-                  <span className="kv-val tabular">±{Math.round(selectedLocationTrust.accuracyMeters ?? 0)} m</span>
-                  <span className="kv-key">Fix age</span>
-                  <span className="kv-val tabular">{formatAge(selectedLocationTrust.ageSeconds ?? 0)} old</span>
-                  <span className="kv-key">Trust status</span>
-                  <span className="kv-val">
-                    <span className={`badge ${selectedLocationTrust.status === 'fresh' ? 'badge-green' : 'badge-amber'}`}>
-                      {selectedLocationTrust.label}
-                    </span>
-                  </span>
-                </div>
-                {selectedLocationTrust.warning && (
-                  <div className="alert-box alert-box-amber" style={{ marginTop: 8, marginBottom: 0 }}>
-                    {selectedLocationTrust.warning}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-
-          <div className="detail-section">
-            <h3 className="detail-section-title">Scene hazards (adds fire / rescue)</h3>
+            <h3 className="detail-section-title">Hazards</h3>
             <div className="hazard-row">
               {(['fire', 'entrapment', 'hazard'] as Array<keyof HazardFlags>).map((key) => (
                 <label key={key} className={`checkbox-chip ${selectedState.hazards[key] ? 'is-checked' : ''}`}>
@@ -594,160 +566,58 @@ export function DashboardScreen({
                 </label>
               ))}
             </div>
-            <p style={{ fontSize: 11, color: '#4a535e', margin: '8px 0 0' }}>
-              {selectedTriage.demoRuleNotice} Required capabilities:{' '}
-              <strong>{selectedTriage.requiredCapabilities.join(', ') || 'General emergency'}</strong>.
-            </p>
-          </div>
-
-          {/* K-Fold CV ML Assessment */}
-          <div className="detail-section">
-            <h3 className="detail-section-title">
-              ML model prediction ({mlModel.cv.k}-fold CV · {(mlModel.cv.meanAccuracy * 100).toFixed(1)}% acc)
-            </h3>
-            <div className="rec-item" style={{ marginBottom: 0 }}>
-              <div className="rec-item-head">
-                <span className="rec-unit-name">
-                  Softmax output: {mlPredSelected.predictedLevel} ({(mlPredSelected.confidence * 100).toFixed(0)}% conf)
-                </span>
-                <span className="badge badge-navy tabular">
-                  D1 {(mlPredSelected.probabilities.D1 * 100).toFixed(0)}% · D2 {(mlPredSelected.probabilities.D2 * 100).toFixed(0)}% · D3 {(mlPredSelected.probabilities.D3 * 100).toFixed(0)}%
-                </span>
-              </div>
-              <div className="rec-role">
-                Top drivers: {mlPredSelected.topDrivers.join(', ')}
-              </div>
-            </div>
           </div>
 
           <div className="detail-section">
-            <h3 className="detail-section-title">Recommended units (&quot;why this unit&quot;)</h3>
+            <h3 className="detail-section-title">Assigned / Recommended Dispatch</h3>
             {selectedRecommendation.unmetNeeds.map((need, idx) => (
               <div key={idx} className="alert-box alert-box-red">{need}</div>
             ))}
-            {selectedState.assignedUnitIds.length > 0 && (
-              <div className="alert-box alert-box-navy">
-                <strong>Currently assigned:</strong> {selectedState.assignedUnitIds.join(', ')}
-                {selectedState.confirmedBy ? ` — confirmed by ${selectedState.confirmedBy}` : ''}
-                {selectedState.overridden && selectedState.overrideReason
-                  ? ` (Override: ${selectedState.overrideReason})`
-                  : ''}
-              </div>
-            )}
             {selectedRecommendation.units.length === 0 ? (
               <p style={{ margin: 0, fontSize: 12, color: '#4a535e' }}>
                 {selectedTriage.level === 'D3'
-                  ? 'D3 Monitor: no dispatch recommended. Continue watching.'
-                  : selectedLocationTrust.status === 'missing'
-                    ? 'Cannot compute unit ETAs without coordinates.'
-                    : 'No available fresh units left for auto-recommendation.'}
+                  ? 'D3 Monitor: watch without dispatch.'
+                  : 'No available fresh units.'}
               </p>
             ) : (
               selectedRecommendation.units.map((uRec) => {
                 const fetched = selectedRecRoutes.units[uRec.unit.unitId];
                 const activeR = activeUnitRoutes[uRec.unit.unitId]?.route;
                 const displayRoute = activeR ?? fetched ?? uRec.route;
-                const originLabel = unitOrigins[uRec.unit.unitId]?.label ?? `${uRec.unit.label} (${uRec.unit.homeZone})`;
-                const destHospName =
-                  hospitals.find((h) => h.hospitalId === selectedState.recommendedHospitalId)?.shortName ??
-                  selectedRecommendation.hospital?.hospital.shortName ??
-                  'TBD';
-                const sameZoneCount = units.filter(
-                  (o) =>
-                    o.status === 'available' &&
-                    o.homeZone === uRec.unit.homeZone &&
-                    o.type === uRec.unit.type &&
-                    o.unitId !== uRec.unit.unitId
-                ).length;
-                const mlUnit = scoreUnitWithML(
-                  mlModel,
-                  uRec.unit,
-                  selectedTriage.level,
-                  displayRoute,
-                  sameZoneCount,
-                  Boolean(displayRoute.avoidedClosure || displayRoute.note?.includes('Detour')),
-                  nowMs
-                );
+                const originLabel = unitOrigins[uRec.unit.unitId]?.label ?? uRec.unit.homeZone;
                 return (
                   <div key={uRec.unit.unitId} className="rec-item">
                     <div className="rec-item-head">
                       <span className="rec-unit-name">{uRec.unit.callSign}</span>
-                      <div className="action-row" style={{ gap: 4 }}>
-                        <span className="badge badge-green tabular">ML {mlUnit.suitabilityScore}/100</span>
-                        <span className="badge badge-navy tabular">ETA {displayRoute.etaMinutes.toFixed(1)} min</span>
-                      </div>
+                      <span className="badge badge-navy tabular">ETA {displayRoute.etaMinutes.toFixed(1)} min</span>
                     </div>
                     <div className="rec-role">
-                      <strong>From:</strong> {originLabel} → <strong>Scene:</strong> {selectedIncident.incidentId} →{' '}
-                      <strong>Hospital:</strong> {destHospName}
+                      {originLabel} ({displayRoute.distanceKm.toFixed(1)} km) · {uRec.reasons[0] ?? 'Best match'}
                     </div>
-                    {displayRoute.optimizationReason && (
-                      <div style={{ fontSize: 11.5, color: '#162e51', marginTop: 4, fontWeight: 600 }}>
-                        {displayRoute.optimizationReason}
-                      </div>
-                    )}
-                    <ul className="rec-reasons">
-                      {uRec.reasons.map((r, i) => <li key={i}>{r}</li>)}
-                    </ul>
                   </div>
                 );
               })
             )}
-          </div>
 
-          <div className="detail-section">
-            <h3 className="detail-section-title">Recommended hospital (simulated)</h3>
-            {!selectedRecommendation.hospital ? (
-              <p style={{ margin: 0, fontSize: 12, color: '#4a535e' }}>
-                No destination recommended until location and dispatch level require transport.
-              </p>
-            ) : (
+            {selectedRecommendation.hospital && (
               (() => {
                 const hospRoute = selectedRecRoutes.hospital ?? selectedRecommendation.hospital.route;
+                const freeBeds = Math.max(
+                  0,
+                  selectedRecommendation.hospital.hospital.emergencyBeds -
+                    selectedRecommendation.hospital.hospital.reservedEmergencyBeds
+                );
                 return (
-                  <div className="rec-item" style={{ marginBottom: 0 }}>
+                  <div className="rec-item" style={{ marginBottom: 0, borderLeftColor: '#188038' }}>
                     <div className="rec-item-head">
-                      <span className="rec-unit-name">{selectedRecommendation.hospital.hospital.name}</span>
+                      <span className="rec-unit-name">{selectedRecommendation.hospital.hospital.shortName}</span>
                       <span className="badge badge-green tabular">ETA {hospRoute.etaMinutes.toFixed(1)} min</span>
                     </div>
                     <div className="rec-role">
-                      <strong>From scene:</strong> {selectedIncident.incidentId} → <strong>To:</strong>{' '}
-                      {selectedRecommendation.hospital.hospital.shortName} · Level{' '}
-                      {selectedRecommendation.hospital.hospital.traumaLevel} · ED beds free:{' '}
-                      {Math.max(
-                        0,
-                        selectedRecommendation.hospital.hospital.emergencyBeds -
-                          selectedRecommendation.hospital.hospital.reservedEmergencyBeds
-                      )}
+                      Level {selectedRecommendation.hospital.hospital.traumaLevel} · {freeBeds} ED beds free
+                      {selectedRecommendation.hospital.readinessUnconfirmed ? ' · Readiness >30m' : ''}
                     </div>
-                    {hospRoute.optimizationReason && (
-                      <div style={{ fontSize: 11.5, color: '#162e51', marginTop: 4, fontWeight: 600 }}>
-                        {hospRoute.optimizationReason}
-                      </div>
-                    )}
-                <div className="queue-flags" style={{ marginTop: 6 }}>
-                  {selectedRecommendation.hospital.matchedCapabilities.map((c) => (
-                    <span key={c} className="badge badge-green">{c}</span>
-                  ))}
-                  {selectedRecommendation.hospital.missingCapabilities.map((c) => (
-                    <span key={c} className="badge badge-red">Missing: {c}</span>
-                  ))}
-                  {selectedRecommendation.hospital.readinessUnconfirmed && (
-                    <span className="badge badge-amber">Unconfirmed (&gt;30 min)</span>
-                  )}
-                </div>
-                {selectedRecommendation.hospital.stabiliseThenTransferOption && (
-                  <div className="alert-box alert-box-navy" style={{ marginTop: 8, marginBottom: 0 }}>
-                    <strong>Stabilise vs. Direct comparison (D1):</strong> Stabilise here (
-                    {selectedRecommendation.hospital.stabiliseThenTransferOption.stabiliseEtaMinutes.toFixed(1)} min) then transfer, OR go directly to{' '}
-                    {selectedRecommendation.hospital.stabiliseThenTransferOption.directHospital.shortName} (
-                    {selectedRecommendation.hospital.stabiliseThenTransferOption.directEtaMinutes.toFixed(1)} min). Decide with medical advice.
                   </div>
-                )}
-                {selectedRecommendation.hospital.warnings.map((w, idx) => (
-                  <div key={idx} className="alert-box alert-box-amber" style={{ marginTop: 8, marginBottom: 0 }}>{w}</div>
-                ))}
-              </div>
                 );
               })()
             )}
