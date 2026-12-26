@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "seed:incidents": "node scripts/seed-incidents.mjs"
+    "seed:incidents": "node scripts/seed-incidents.mjs",
+    "simulate:notify": "node scripts/send-apk-notify.mjs"
   },
   "dependencies": {
     "@fontsource/public-sans": "^5.1.1",

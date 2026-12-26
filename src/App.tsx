@@ -56,6 +56,7 @@ import {
 import { HospitalsScreen } from './components/HospitalsScreen';
 import { LoginScreen, type SessionUser } from './components/LoginScreen';
 import { MetricsScreen } from './components/MetricsScreen';
+import { PhoneAppSim } from './components/PhoneAppSim';
 import { QueueScreen } from './components/QueueScreen';
 import { ResponderView } from './components/ResponderView';
 import { SimulatorScreen } from './components/SimulatorScreen';
@@ -69,6 +70,7 @@ type NavTab =
   | 'Hospitals'
   | 'Timeline'
   | 'Simulator'
+  | 'Phone Sim'
   | 'Metrics'
   | 'Responder view'
   | 'Hospital view';
@@ -207,8 +209,15 @@ export function App() {
             const map = new Map(prev.map((i) => [i.incidentId, i]));
             let changed = false;
             for (const item of normalized) {
-              if (!map.has(item.incidentId)) changed = true;
-              map.set(item.incidentId, item);
+              const existing = map.get(item.incidentId);
+              if (
+                !existing ||
+                existing.userResponse !== item.userResponse ||
+                existing.state !== item.state
+              ) {
+                changed = true;
+                map.set(item.incidentId, item);
+              }
             }
             return changed ? Array.from(map.values()) : prev;
           });
@@ -230,9 +239,21 @@ export function App() {
                   hazards: { fire: false, entrapment: false, hazard: false },
                   assignedUnitIds: [],
                   recommendedHospitalId: null,
-                  notes: ['Received live from Android APK via zero-account local /notify relay.'],
-                  flags: ['APK_LIVE_RELAY'],
+                  notes: ['Received live via local /notify relay.'],
+                  flags: ['LOCAL_NOTIFY_RELAY'],
                   version: 1
+                };
+              } else if (
+                item.userResponse === 'SAFE' &&
+                next[item.incidentId].status !== 'CANCELLED' &&
+                next[item.incidentId].status !== 'SAFE_PENDING_CONFIRM'
+              ) {
+                changed = true;
+                next[item.incidentId] = {
+                  ...next[item.incidentId],
+                  status: 'SAFE_PENDING_CONFIRM',
+                  flags: Array.from(new Set([...next[item.incidentId].flags, 'USER_MARKED_SAFE'])),
+                  version: next[item.incidentId].version + 1
                 };
               }
             }
@@ -1224,7 +1245,7 @@ export function App() {
       ? ['Responder view']
       : sessionUser?.role === 'hospital'
         ? ['Hospital view']
-        : ['Dashboard', 'Queue', 'Units', 'Hospitals', 'Timeline', 'Simulator', 'Metrics', 'Responder view', 'Hospital view'];
+        : ['Dashboard', 'Queue', 'Units', 'Hospitals', 'Timeline', 'Simulator', 'Phone Sim', 'Metrics', 'Responder view', 'Hospital view'];
 
   const responderUnit = units.find((u) => u.unitId === (sessionUser?.unitId ?? 'AMB-A1')) ?? units[0];
   const responderIncident = responderUnit?.activeIncidentId
@@ -1469,6 +1490,8 @@ export function App() {
           onTriggerFakeIncident={handleTriggerFakeIncident}
           onEmitApkIncident={handleEmitApkIncident}
         />
+      ) : activeNav === 'Phone Sim' ? (
+        <PhoneAppSim onOpenDashboard={() => setActiveNav('Dashboard')} />
       ) : activeNav === 'Metrics' ? (
         <MetricsScreen
           incidents={incidents}

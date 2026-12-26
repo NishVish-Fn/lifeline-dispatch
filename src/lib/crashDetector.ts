@@ -311,7 +311,13 @@ export function scoreSensorTrace(samples: SensorCsvSample[]): CrashDetectionAnal
 
 export function buildApkIncidentFromAnalysis(
   analysis: CrashDetectionAnalysis,
-  options?: { incidentId?: string; userId?: string; displayName?: string; userResponse?: 'NO_RESPONSE_AFTER_COUNTDOWN' | 'USER_I_NEED_HELP_P0'; nowMs?: number }
+  options?: {
+    incidentId?: string;
+    userId?: string;
+    displayName?: string;
+    userResponse?: 'NO_RESPONSE_AFTER_COUNTDOWN' | 'USER_I_NEED_HELP_P0' | 'CANCELLED_SAFE';
+    nowMs?: number;
+  }
 ): RawApkIncidentPayload {
   const now = options?.nowMs ?? Date.now();
   const id = options?.incidentId ?? `INC-APK-${String(now).slice(-5)}`;
