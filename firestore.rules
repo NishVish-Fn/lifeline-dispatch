@@ -1,0 +1,154 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userRole() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+        : 'none';
+    }
+
+    function isDispatcher() {
+      return userRole() == 'dispatcher' || userRole() == 'backup_dispatcher';
+    }
+
+    function isResponder() {
+      return userRole() == 'responder';
+    }
+
+    function isHospitalStaff() {
+      return userRole() == 'hospital';
+    }
+
+    function myUnitId() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.unitId;
+    }
+
+    function myHospitalId() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.hospitalId;
+    }
+
+    // Users profile & role registry
+    match /users/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isDispatcher());
+      // Users cannot self-elevate to dispatcher, responder, or hospital roles.
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == 'user';
+      allow update: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role;
+      allow delete: if false;
+    }
+
+    // App-owned incidents collection: dispatchers/responders/hospitals NEVER overwrite app fields.
+    match /incidents/{incidentId} {
+      allow read: if isDispatcher()
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || (isResponder() && exists(/databases/$(database)/documents/dispatches/$(incidentId))
+            && get(/databases/$(database)/documents/dispatches/$(incidentId)).data.assignedUnitIds.hasAny([myUnitId()]));
+
+      // Citizens can create only their own authenticated incident with valid basic fields.
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.incidentId == incidentId
+        && request.resource.data.keys().hasAll([
+          'incidentId', 'userId', 'displayName', 'eventTimestamp',
+          'escalationTimestamp', 'latitude', 'longitude',
+          'locationAccuracyMeters', 'locationTimestamp',
+          'priority', 'score', 'userResponse', 'deliveryStatus', 'state'
+        ])
+        && request.resource.data.score is number
+        && request.resource.data.score >= 0
+        && request.resource.data.score <= 100
+        && request.resource.data.userResponse in ['HELP', 'SAFE', 'NO_RESPONSE', 'CANCELLED', 'PENDING']
+        && request.resource.data.state in ['PENDING', 'ESCALATED', 'CANCELLED', 'RESOLVED'];
+
+      // Only the owning app user may update response/state/location fields (no deletion).
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.incidentId == resource.data.incidentId
+        && request.resource.data.eventTimestamp == resource.data.eventTimestamp;
+
+      allow delete: if false;
+    }
+
+    // Dispatch-owned workflow records (one per incidentId)
+    match /dispatches/{incidentId} {
+      allow read: if isDispatcher()
+        || (isResponder() && resource.data.assignedUnitIds.hasAny([myUnitId()]))
+        || (isHospitalStaff() && resource.data.offeredHospitalIds.hasAny([myHospitalId()]));
+
+      allow create: if isDispatcher()
+        && request.resource.data.incidentId == incidentId;
+
+      allow update: if isDispatcher()
+        || (isResponder()
+            && resource.data.assignedUnitIds.hasAny([myUnitId()])
+            && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['responderUpdates', 'triageAnswers', 'patients', 'updatedAt']))
+        || (isHospitalStaff()
+            && resource.data.offeredHospitalIds.hasAny([myHospitalId()])
+            && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['hospitalOffers', 'updatedAt']));
+
+      allow delete: if false;
+    }
+
+    // Units (simulated ambulances, police, fire/rescue, volunteers)
+    match /units/{unitId} {
+      allow read: if isDispatcher()
+        || (isResponder() && myUnitId() == unitId);
+
+      allow create: if isDispatcher();
+
+      allow update: if isDispatcher()
+        || (isResponder()
+            && myUnitId() == unitId
+            && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'latitude', 'longitude', 'locationUpdatedAt']));
+
+      allow delete: if false;
+    }
+
+    // Hospitals (simulated readiness and capacity)
+    match /hospitals/{hospitalId} {
+      allow read: if isDispatcher() || isResponder() || isHospitalStaff();
+
+      allow create: if isDispatcher();
+
+      allow update: if isDispatcher()
+        || (isHospitalStaff()
+            && myHospitalId() == hospitalId
+            && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly([
+                 'traumaLevel', 'emergencyBeds', 'icuBeds', 'ventilators',
+                 'hasNeurosurgery', 'hasOrthopaedics', 'hasCT', 'hasBlood',
+                 'hasSurgery', 'canResuscitate', 'accepting', 'readinessUpdatedAt'
+               ]));
+
+      allow delete: if false;
+    }
+
+    // Append-only audit log: immutable once written
+    match /auditLog/{logId} {
+      allow read: if isDispatcher();
+      allow create: if (isDispatcher() || isResponder() || isHospitalStaff())
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.keys().hasAll([
+          'logId', 'timestamp', 'actorUid', 'actorRole', 'action', 'reason'
+        ]);
+      allow update, delete: if false;
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
