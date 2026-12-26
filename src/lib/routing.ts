@@ -287,3 +287,47 @@ export async function fetchRoadRoute(
 
   return computeRouteSync(fromLat, fromLng, toLat, toLng, options);
 }
+
+// Serialized queue ensuring <= 1 external request per 1.1 s (strict OSRM public demo compliance)
+let queueTail: Promise<unknown> = Promise.resolve();
+
+export function fetchRoadRouteQueued(
+  fromLat: number,
+  fromLng: number,
+  toLat: number,
+  toLng: number,
+  options: RouteOptions
+): Promise<RouteEstimate> {
+  if (options.routingServiceDown || options.provider === 'fallback') {
+    return Promise.resolve({
+      ...computeRouteSync(fromLat, fromLng, toLat, toLng, options),
+      source: 'straight-line-fallback',
+      note: 'Routing service unavailable — straight-line estimate (fallback).'
+    });
+  }
+
+  hydrateCacheFromStorage();
+  const key = makeCacheKey(
+    fromLat,
+    fromLng,
+    toLat,
+    toLng,
+    options.closures,
+    options.trafficFactor,
+    options.weatherFactor
+  );
+  const cached = routeCache.get(key);
+  if (cached && Date.now() - cached.savedAt < CACHE_TTL_MS) {
+    return Promise.resolve({ ...cached.value, source: 'cached' });
+  }
+
+  const job = queueTail.then(async () => {
+    const waitMs = Math.max(0, 1100 - (Date.now() - lastExternalCallMs));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    return fetchRoadRoute(fromLat, fromLng, toLat, toLng, options);
+  });
+  queueTail = job.catch(() => undefined);
+  return job;
+}

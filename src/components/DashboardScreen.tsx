@@ -9,9 +9,10 @@ import type {
   HazardFlags,
   Hospital,
   IncidentDispatchState,
-  RoadClosure
+  RoadClosure,
+  RouteEstimate
 } from '../types/domain';
-import { LiveMap } from './LiveMap';
+import { LiveMap, type ActiveUnitRouteState } from './LiveMap';
 
 type QueueFilter = 'ALL' | 'D1' | 'D2' | 'D3' | 'PENDING';
 const LEVEL_WEIGHT: Record<DispatchLevel, number> = { D1: 3, D2: 2, D3: 1 };
@@ -22,6 +23,11 @@ interface DashboardScreenProps {
   triageById: Record<string, TriageResult>;
   levelsById: Record<string, DispatchLevel>;
   units: DispatchUnit[];
+  activeUnitRoutes: Record<string, ActiveUnitRouteState>;
+  selectedRecRoutes: {
+    units: Record<string, RouteEstimate>;
+    hospital: RouteEstimate | null;
+  };
   hospitals: Hospital[];
   closures: RoadClosure[];
   selectedIncidentId: string;
@@ -47,6 +53,8 @@ export function DashboardScreen({
   triageById,
   levelsById,
   units,
+  activeUnitRoutes,
+  selectedRecRoutes,
   hospitals,
   closures,
   selectedIncidentId,
@@ -353,6 +361,8 @@ export function DashboardScreen({
           selectedIncidentId={selectedIncident.incidentId}
           onSelectIncident={onSelectIncident}
           units={units}
+          activeUnitRoutes={activeUnitRoutes}
+          selectedRecRoutes={selectedRecRoutes}
           hospitals={hospitals}
           closures={closures}
           selectedRecommendation={selectedRecommendation}
@@ -368,17 +378,17 @@ export function DashboardScreen({
               <span className="legend-swatch" style={{ background: '#e5a000' }} /> D2 urgent
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#1a4480' }} /> Available unit
+              <span className="legend-swatch" style={{ background: '#1a4480' }} /> Available / en route
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#ffffff', borderColor: '#2b7a3d', borderWidth: 2 }} /> Hospital (ED beds)
+              <span className="legend-swatch" style={{ background: '#1e602e' }} /> Transporting
             </span>
             <span className="legend-item">
               <span className="legend-swatch" style={{ background: '#f7dfd7', borderColor: '#b50909', borderStyle: 'dashed' }} /> Road closure
             </span>
           </div>
           <span className="tabular" style={{ color: '#4a535e' }}>
-            Dashed routes = straight-line fallback (1.32x urban factor)
+            Solid line = real road route (OSRM/ORS) · Dashed = straight-line fallback
           </span>
         </div>
       </section>

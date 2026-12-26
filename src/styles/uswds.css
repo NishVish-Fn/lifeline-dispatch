@@ -653,6 +653,13 @@ textarea {
   outline: 1px solid #1b1b1b;
 }
 
+.ll-marker-unit-transport {
+  background: #1e602e;
+  color: #ffffff;
+  border-color: #ffffff;
+  outline: 1px solid #164022;
+}
+
 .ll-marker-unit-stale {
   background: #faefc2;
   color: #4d3b05;

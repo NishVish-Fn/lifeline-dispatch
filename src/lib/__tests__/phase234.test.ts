@@ -15,7 +15,7 @@ import {
 } from '../hungarian';
 import { chooseHospital, findPotentialDuplicates } from '../recommend';
 import { selectStableRoute } from '../routing';
-import { resolveJunctionConflict } from '../simulation';
+import { moveAlongPolyline, resolveJunctionConflict } from '../simulation';
 import {
   checkReportRateLimit,
   txAssignUnitsAndReserveBeds,
@@ -319,6 +319,24 @@ describe('Extreme cases, routing stability, junction conflicts & benchmark', () 
   it('resolves junction conflicts by dispatch level then arrival time', () => {
     expect(resolveJunctionConflict('A', 'D2', 1, 'B', 'D1', 5).proceedFirst).toBe('B');
     expect(resolveJunctionConflict('A', 'D1', 2, 'B', 'D1', 6).proceedFirst).toBe('A');
+  });
+
+  it('moves units smoothly along road polylines and slows for sharp turns', () => {
+    // 90-degree turn: north then east
+    const LShape: Array<[number, number]> = [
+      [12.97, 77.64],
+      [12.972, 77.64],
+      [12.972, 77.642]
+    ];
+    const step = moveAlongPolyline(LShape, 0, 0.1);
+    expect(step.arrived).toBe(false);
+    expect(step.slowedForTurn).toBe(true);
+    expect(step.lat).toBeGreaterThan(12.97);
+    expect(step.lng).toBeCloseTo(77.64, 5);
+    const done = moveAlongPolyline(LShape, 0.4, 0.2);
+    expect(done.arrived).toBe(true);
+    expect(done.lat).toBeCloseTo(12.972, 5);
+    expect(done.lng).toBeCloseTo(77.642, 5);
   });
 
   it('detects duplicate reports and validates clinical worsening recalculation', () => {
