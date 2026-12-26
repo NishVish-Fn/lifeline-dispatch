@@ -405,7 +405,7 @@ export function DashboardScreen() {
       {/* Compact operational status strip */}
       <div className="status-strip" aria-live="polite">
         <div className="kpi-inline-group">
-          <span className="kpi-inline">
+          <span className={`kpi-inline ${kpis.unconfirmedD1 > 0 ? 'is-alert-chip' : ''}`}>
             <span className="kpi-inline-label">D1 awaiting confirmation:</span>
             <span className={`kpi-inline-value tabular ${kpis.unconfirmedD1 > 0 ? 'is-alert' : ''}`}>
               {kpis.unconfirmedD1}
