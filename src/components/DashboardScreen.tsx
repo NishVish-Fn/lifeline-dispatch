@@ -30,6 +30,9 @@ interface DashboardScreenProps {
   onChangeTraffic: (val: number) => void;
   weatherFactor: number;
   onChangeWeather: (val: number) => void;
+  simRunning: boolean;
+  onToggleSim: () => void;
+  onStepSim: () => void;
   onToggleClosure: (id: string) => void;
   onToggleHazard: (incidentId: string, key: keyof HazardFlags) => void;
   onConfirmDispatch: (incidentId: string) => void;
@@ -52,6 +55,9 @@ export function DashboardScreen({
   onChangeTraffic,
   weatherFactor,
   onChangeWeather,
+  simRunning,
+  onToggleSim,
+  onStepSim,
   onToggleClosure,
   onToggleHazard,
   onConfirmDispatch,
@@ -313,6 +319,20 @@ export function DashboardScreen({
             </label>
           </div>
           <div className="map-toolbar-group">
+            <button
+              type="button"
+              className={`btn btn-sm ${simRunning ? 'btn-primary' : 'btn-outline'}`}
+              onClick={onToggleSim}
+            >
+              {simRunning ? 'Pause movement' : 'Start movement'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={onStepSim}
+            >
+              Step
+            </button>
             {closures.map((c) => (
               <button
                 key={c.id}
@@ -328,6 +348,7 @@ export function DashboardScreen({
 
         <LiveMap
           incidents={incidents}
+          dispatchStates={dispatchStates}
           levelsById={levelsById}
           selectedIncidentId={selectedIncident.incidentId}
           onSelectIncident={onSelectIncident}

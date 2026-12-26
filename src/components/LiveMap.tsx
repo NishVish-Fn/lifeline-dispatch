@@ -6,6 +6,7 @@ import type {
   DispatchLevel,
   DispatchUnit,
   Hospital,
+  IncidentDispatchState,
   RoadClosure
 } from '../types/domain';
 import type { DispatchRecommendation } from '../lib/recommend';
@@ -13,6 +14,7 @@ import { evaluateLocationTrust, FRESH_LOCATION_MAX_SECONDS } from '../lib/geo';
 
 interface LiveMapProps {
   incidents: AppIncident[];
+  dispatchStates: Record<string, IncidentDispatchState>;
   levelsById: Record<string, DispatchLevel>;
   selectedIncidentId: string | null;
   onSelectIncident: (id: string) => void;
@@ -23,10 +25,11 @@ interface LiveMapProps {
   nowMs: number;
 }
 
-const BENGALURU_CENTER: [number, number] = [12.965, 77.618];
+const BENGALURU_CENTER: [number, number] = [12.955, 77.625];
 
 export function LiveMap({
   incidents,
+  dispatchStates,
   levelsById,
   selectedIncidentId,
   onSelectIncident,
@@ -39,6 +42,7 @@ export function LiveMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const overlayRef = useRef<L.LayerGroup | null>(null);
+  const initialSelectedRef = useRef(true);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -87,7 +91,50 @@ export function LiveMap({
         .addTo(layerGroup);
     }
 
-    // 2. Recommended route lines for selected incident (straight-line fallback clearly dashed)
+    // 2. Active moving unit route lines (visible even when another incident is selected)
+    for (const u of units) {
+      if ((u.status === 'en_route' || u.status === 'assigned') && u.activeIncidentId) {
+        const tgt = incidents.find((i) => i.incidentId === u.activeIncidentId);
+        if (tgt && tgt.latitude !== null && tgt.longitude !== null) {
+          L.polyline(
+            [
+              [u.latitude, u.longitude],
+              [tgt.latitude, tgt.longitude]
+            ],
+            {
+              color: '#005ea2',
+              weight: 2.5,
+              dashArray: '5, 5',
+              opacity: 0.75
+            }
+          )
+            .bindTooltip(`${u.callSign} en route → ${tgt.incidentId}`)
+            .addTo(layerGroup);
+        }
+      } else if (u.status === 'transporting' && u.activeIncidentId) {
+        const recHospId = dispatchStates[u.activeIncidentId]?.recommendedHospitalId;
+        const targetHosp =
+          hospitals.find((h) => h.hospitalId === recHospId) ?? hospitals[0];
+        if (targetHosp) {
+          L.polyline(
+            [
+              [u.latitude, u.longitude],
+              [targetHosp.latitude, targetHosp.longitude]
+            ],
+            {
+              color: '#2b7a3d',
+              weight: 2.5,
+              dashArray: '4, 5',
+              opacity: 0.85
+            }
+          )
+            .bindTooltip(`${u.callSign} transporting → ${targetHosp.shortName}`)
+            .addTo(layerGroup);
+        }
+      }
+    }
+
+    // 2b. Recommended route lines for selected incident (straight-line fallback clearly dashed)
     const selectedInc = incidents.find((i) => i.incidentId === selectedIncidentId);
     if (
       selectedInc &&
@@ -153,12 +200,22 @@ export function LiveMap({
         : u.status === 'available'
           ? 'll-marker-unit'
           : 'll-marker-unit-busy';
-      const shortTag = u.unitId;
+      const statusTag =
+        u.status === 'en_route'
+          ? ' ▸'
+          : u.status === 'transporting'
+            ? ' →H'
+            : u.status === 'on_scene'
+              ? ' ●'
+              : u.status === 'assigned'
+                ? ' *'
+                : '';
+      const shortTag = `${u.unitId}${statusTag}`;
       const icon = L.divIcon({
         className: '',
         html: `<div class="ll-marker ${cls}">${shortTag}</div>`,
-        iconSize: [58, 20],
-        iconAnchor: [29, 10]
+        iconSize: [74, 22],
+        iconAnchor: [37, 11]
       });
       L.marker([u.latitude, u.longitude], { icon })
         .bindTooltip(`${u.callSign} — ${u.label} · Status: ${u.status} · GPS age: ${ageSec} s${stale ? ' (STALE)' : ''}`)
@@ -206,16 +263,22 @@ export function LiveMap({
       marker.on('click', () => onSelectIncident(inc.incidentId));
       marker.addTo(layerGroup);
     }
-  }, [incidents, levelsById, selectedIncidentId, onSelectIncident, units, hospitals, closures, selectedRecommendation, nowMs]);
+  }, [incidents, dispatchStates, levelsById, selectedIncidentId, onSelectIncident, units, hospitals, closures, selectedRecommendation, nowMs]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !selectedIncidentId) return;
+    if (initialSelectedRef.current) {
+      initialSelectedRef.current = false;
+      return;
+    }
     const inc = incidents.find((i) => i.incidentId === selectedIncidentId);
     if (inc && inc.latitude !== null && inc.longitude !== null) {
       map.panTo([inc.latitude, inc.longitude], { animate: true, duration: 0.35 });
     }
-  }, [selectedIncidentId, incidents]);
+    // Only re-pan when the user selects a different incident
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedIncidentId]);
 
   return <div ref={containerRef} className="map-canvas" aria-label="Bengaluru live dispatch simulation map" />;
 }

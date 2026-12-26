@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createBengaluruSeed } from './data/bengaluruSeed';
 import {
   advancePreArrivalOffer,
@@ -73,7 +73,8 @@ export function App() {
   const [weatherFactor, setWeatherFactor] = useState(1.0);
   const [routingServiceDown, setRoutingServiceDown] = useState(false);
   const [offlineBanner, setOfflineBanner] = useState<string | null>(null);
-  const [simRunning, setSimRunning] = useState(false);
+  const [simRunning, setSimRunning] = useState(true);
+  const onSceneTicksRef = useRef<Record<string, number>>({});
 
   const [selectedIncidentId, setSelectedIncidentId] = useState<string>('INC-2612-014');
   const [hungarianPlan, setHungarianPlan] = useState<HungarianAssignment[]>([]);
@@ -87,28 +88,102 @@ export function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Moving-unit simulation tick
+  // Moving-unit simulation tick: assigned -> en_route -> on_scene -> transporting -> handed_over (available)
   const stepMovement = () => {
     const tickNow = Date.now();
+    const eventsToLog: Array<{ action: string; incidentId: string | null; reason: string; unitId: string }> = [];
+
     setUnits((prevUnits) =>
       prevUnits.map((u) => {
-        if ((u.status !== 'assigned' && u.status !== 'en_route') || !u.activeIncidentId) return u;
-        const target = incidents.find((i) => i.incidentId === u.activeIncidentId);
-        if (!target || target.latitude === null || target.longitude === null) return u;
-        const moved = moveUnitToward(u, target.latitude, target.longitude, 0.0028, tickNow);
-        if (moved.arrived) {
-          return { ...moved.unit, status: 'on_scene' };
+        if (!u.activeIncidentId) return u;
+        const targetInc = incidents.find((i) => i.incidentId === u.activeIncidentId);
+        const ds = dispatchStates[u.activeIncidentId];
+        const targetHosp =
+          hospitals.find((h) => h.hospitalId === ds?.recommendedHospitalId) ?? hospitals[0];
+
+        if (u.status === 'assigned' || u.status === 'en_route') {
+          if (!targetInc || targetInc.latitude === null || targetInc.longitude === null) return u;
+          const moved = moveUnitToward(u, targetInc.latitude, targetInc.longitude, 0.00075, tickNow);
+          if (moved.arrived) {
+            onSceneTicksRef.current[u.unitId] = 0;
+            eventsToLog.push({
+              action: 'UNIT_ON_SCENE',
+              incidentId: u.activeIncidentId,
+              unitId: u.unitId,
+              reason: `${u.callSign} arrived on scene at ${u.activeIncidentId}.`
+            });
+            return { ...moved.unit, status: 'on_scene' };
+          }
+          return { ...moved.unit, status: 'en_route' };
         }
-        return { ...moved.unit, status: 'en_route' };
+
+        if (u.status === 'on_scene') {
+          const ticks = (onSceneTicksRef.current[u.unitId] ?? 0) + 1;
+          onSceneTicksRef.current[u.unitId] = ticks;
+          const isAmb = u.type === 'AMBULANCE_ALS' || u.type === 'AMBULANCE_BLS';
+          if (isAmb && ticks >= 5 && targetHosp) {
+            eventsToLog.push({
+              action: 'UNIT_TRANSPORTING',
+              incidentId: u.activeIncidentId,
+              unitId: u.unitId,
+              reason: `${u.callSign} departing scene, transporting patient to ${targetHosp.shortName}.`
+            });
+            return { ...u, status: 'transporting', locationUpdatedAt: tickNow };
+          }
+          if (!isAmb && ticks >= 8) {
+            eventsToLog.push({
+              action: 'UNIT_CLEARED',
+              incidentId: u.activeIncidentId,
+              unitId: u.unitId,
+              reason: `${u.callSign} cleared scene and returned to available.`
+            });
+            return { ...u, status: 'available', activeIncidentId: null, locationUpdatedAt: tickNow };
+          }
+          return { ...u, locationUpdatedAt: tickNow };
+        }
+
+        if (u.status === 'transporting' && targetHosp) {
+          const moved = moveUnitToward(u, targetHosp.latitude, targetHosp.longitude, 0.00075, tickNow);
+          if (moved.arrived) {
+            delete onSceneTicksRef.current[u.unitId];
+            eventsToLog.push({
+              action: 'PATIENT_HANDED_OVER',
+              incidentId: u.activeIncidentId,
+              unitId: u.unitId,
+              reason: `${u.callSign} completed handover at ${targetHosp.shortName} and returned to available.`
+            });
+            return { ...moved.unit, status: 'available', activeIncidentId: null };
+          }
+          return moved.unit;
+        }
+
+        return u;
       })
     );
+
+    if (eventsToLog.length > 0) {
+      setToast(eventsToLog[0].reason);
+      setAuditLog((prev) => [
+        ...eventsToLog.map((ev, idx) => ({
+          logId: `LOG-${tickNow}-${idx}-${Math.floor(Math.random() * 999)}`,
+          timestamp: tickNow,
+          actorName: 'Simulation Clock',
+          actorRole: 'dispatcher' as const,
+          action: ev.action,
+          incidentId: ev.incidentId,
+          inputs: { unitId: ev.unitId },
+          reason: ev.reason
+        })),
+        ...prev
+      ].slice(0, 120));
+    }
   };
 
   useEffect(() => {
     if (!simRunning) return;
-    const t = window.setInterval(stepMovement, 1400);
+    const t = window.setInterval(stepMovement, 1000);
     return () => window.clearInterval(t);
-  }, [simRunning, incidents]);
+  }, [simRunning, incidents, dispatchStates, hospitals]);
 
   // Evaluate 60 s pre-arrival timeouts automatically
   useEffect(() => {
@@ -553,6 +628,7 @@ export function App() {
 
   const availAls = units.filter((u) => u.type === 'AMBULANCE_ALS' && u.status === 'available').length;
   const availBls = units.filter((u) => u.type === 'AMBULANCE_BLS' && u.status === 'available').length;
+  const movingUnits = units.filter((u) => u.status === 'en_route' || u.status === 'transporting' || u.status === 'assigned').length;
   const acceptingHosp = hospitals.filter((h) => h.accepting).length;
   const unconfirmedD1 = incidents.filter(
     (i) => levelsById[i.incidentId] === 'D1' && dispatchStates[i.incidentId]?.status === 'AWAITING_CONFIRMATION'
@@ -661,6 +737,10 @@ export function App() {
               <span className="kpi-inline-value tabular">{availAls} / {availBls}</span>
             </span>
             <span className="kpi-inline">
+              <span className="kpi-inline-label">Moving units:</span>
+              <span className="kpi-inline-value tabular">{movingUnits}</span>
+            </span>
+            <span className="kpi-inline">
               <span className="kpi-inline-label">Accepting hospitals:</span>
               <span className="kpi-inline-value tabular">{acceptingHosp} / {hospitals.length}</span>
             </span>
@@ -702,6 +782,9 @@ export function App() {
           onChangeTraffic={setTrafficFactor}
           weatherFactor={weatherFactor}
           onChangeWeather={setWeatherFactor}
+          simRunning={simRunning}
+          onToggleSim={() => setSimRunning((v) => !v)}
+          onStepSim={stepMovement}
           onToggleClosure={(id) => {
             setClosures((prev) => prev.map((c) => (c.id === id ? { ...c, active: !c.active } : c)));
             appendAudit('ROAD_CLOSURE_TOGGLED', null, { closureId: id }, `Toggled simulated road closure ${id}.`);
