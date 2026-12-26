@@ -563,9 +563,138 @@ textarea {
   background: #e1e6ec;
 }
 
-/* Slightly tone down raw white OSM tiles so route lines and markers read effortlessly */
+/* Keep CARTO Positron crisp and clean so Google-Maps-style traffic ribbons pop sharply */
 .map-canvas .leaflet-tile-pane {
-  filter: saturate(0.88) contrast(1.03) brightness(0.96);
+  filter: none;
+}
+
+.map-style-switch {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 600;
+  display: flex;
+  gap: 4px;
+  background: #ffffff;
+  border: 1px solid var(--color-border-strong);
+  padding: 3px;
+  border-radius: var(--radius);
+}
+
+/* Crisp directional rotating vehicle SVG markers */
+.ll-veh-wrap {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ll-veh-rot {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+  border-radius: 50%;
+}
+
+.ll-veh-ring-enroute {
+  outline: 2px solid #1a73e8;
+  outline-offset: -1px;
+  background: rgba(26, 115, 232, 0.14);
+}
+
+.ll-veh-ring-transport {
+  outline: 2px solid #188038;
+  outline-offset: -1px;
+  background: rgba(24, 128, 56, 0.16);
+}
+
+.ll-veh-label {
+  position: absolute;
+  top: 30px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 700;
+  background: #162e51;
+  color: #ffffff;
+  padding: 1px 4px;
+  border-radius: 2px;
+  white-space: nowrap;
+  border: 1px solid #ffffff;
+}
+
+/* Compact incident circular pins */
+.ll-inc-pin {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  outline: 1.5px solid #1b1b1b;
+}
+
+.ll-inc-pin.is-d1 {
+  background: #c62828;
+}
+
+.ll-inc-pin.is-d2 {
+  background: #e59400;
+  color: #1b1b1b;
+}
+
+.ll-inc-pin.is-d3 {
+  background: #5f6368;
+}
+
+.ll-inc-pin.is-selected {
+  outline: 3px solid #1a73e8;
+  outline-offset: 2px;
+}
+
+/* Compact hospital pins */
+.ll-hosp-pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 5px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 700;
+  background: #188038;
+  color: #ffffff;
+  border: 1.5px solid #ffffff;
+  outline: 1px solid #164022;
+  border-radius: 2px;
+}
+
+.ll-hosp-pin span {
+  background: #ffffff;
+  color: #164022;
+  padding: 0 3px;
+  font-size: 10px;
+  border-radius: 1px;
+}
+
+.ll-hosp-pin.is-warn {
+  background: #a37800;
+  outline-color: #4d3b05;
+}
+
+.ll-hosp-pin.is-warn span {
+  color: #4d3b05;
 }
 
 .map-footer-bar {

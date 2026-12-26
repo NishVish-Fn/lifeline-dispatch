@@ -348,7 +348,7 @@ export function App() {
 
   useEffect(() => {
     if (!simRunning) return;
-    const t = window.setInterval(stepMovement, 450);
+    const t = window.setInterval(stepMovement, 350);
     return () => window.clearInterval(t);
   }, [simRunning, trafficFactor, weatherFactor]);
 

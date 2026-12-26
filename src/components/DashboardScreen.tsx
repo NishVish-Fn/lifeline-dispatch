@@ -389,26 +389,23 @@ export function DashboardScreen({
         <div className="map-footer-bar">
           <div className="legend-row" aria-label="Map legend">
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#2e7d32' }} /> Free flow
+              <span className="legend-swatch" style={{ background: '#188038' }} /> Free flow
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#d98200' }} /> Slow traffic
+              <span className="legend-swatch" style={{ background: '#f29900' }} /> Slow
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#c62828' }} /> Heavy jam
+              <span className="legend-swatch" style={{ background: '#d93025' }} /> Heavy
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#b50909' }} /> D1 crash
-            </span>
-            <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#1e602e' }} /> Transporting
+              <span className="legend-swatch" style={{ background: '#8c1d18' }} /> Severe jam
             </span>
             <span className="legend-item">
               <span className="legend-swatch" style={{ background: '#f7dfd7', borderColor: '#b50909', borderStyle: 'dashed' }} /> Closure
             </span>
           </div>
           <span className="tabular" style={{ color: '#4a535e' }}>
-            Traffic colors = simulated · Solid = real OSRM road route
+            Traffic &amp; ambient flow = simulated · Real OSRM roads
           </span>
         </div>
       </section>
