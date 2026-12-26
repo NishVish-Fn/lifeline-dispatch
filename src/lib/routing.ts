@@ -1,3 +1,4 @@
+import { segmentTrafficAtIndex } from '../data/trafficCorridors';
 import type { RoadClosure, RouteEstimate } from '../types/domain';
 import { estimateStraightLineRoute } from './geo';
 import { isRouteAffectedByClosure } from './recommend';
@@ -12,11 +13,21 @@ export interface RouteOptions {
   /** Minimum ETA improvement (minutes) required to switch away from previous route (prevents flapping) */
   antiFlapMinGainMinutes?: number;
   priority?: 'high' | 'normal';
+  fromLabel?: string;
+  toLabel?: string;
+}
+
+export interface RouteCandidate {
+  distanceKm: number;
+  baseDurationMin: number;
+  source: RouteEstimate['source'];
+  coordinates: Array<[number, number]>;
+  label?: string;
 }
 
 const routeCache = new Map<string, { value: RouteEstimate; savedAt: number }>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const STORAGE_KEY = 'lifeline_route_cache_v1';
+const STORAGE_KEY = 'lifeline_route_cache_v2';
 let lastExternalCallMs = 0;
 
 function makeCacheKey(
@@ -86,6 +97,72 @@ export function clearRouteCache(): void {
 }
 
 /**
+ * Checks every polyline segment against active road closure circles.
+ */
+export function polylineHitsClosure(
+  coords: Array<[number, number]>,
+  closures: RoadClosure[]
+): RoadClosure | null {
+  if (coords.length < 2) return null;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const hit = isRouteAffectedByClosure(
+      coords[i][0],
+      coords[i][1],
+      coords[i + 1][0],
+      coords[i + 1][1],
+      closures
+    );
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Evaluates a candidate road polyline under live conditions:
+ * road duration, simulated segment traffic speed drops, weather multiplier, and road closures.
+ */
+export function scoreRouteUnderConditions(
+  candidate: RouteCandidate,
+  routeKey: string,
+  closures: RoadClosure[],
+  trafficFactor: number,
+  weatherFactor: number
+): {
+  etaMinutes: number;
+  hitClosure: RoadClosure | null;
+  heavySegments: number;
+  penaltyCost: number;
+} {
+  const hitClosure = polylineHitsClosure(candidate.coordinates, closures);
+  const totalSegs = Math.max(1, candidate.coordinates.length - 1);
+  let speedFactorSum = 0;
+  let heavySegments = 0;
+
+  for (let i = 0; i < totalSegs; i++) {
+    const segT = segmentTrafficAtIndex(routeKey, i, totalSegs, trafficFactor, weatherFactor);
+    speedFactorSum += segT.speedFactor;
+    if (segT.level === 'heavy' || segT.level === 'severe') {
+      heavySegments++;
+    }
+  }
+
+  const avgSpeedFactor = Math.max(0.22, speedFactorSum / totalSegs);
+  const baseMin = Math.max(0.5, candidate.baseDurationMin);
+  // Condition-adjusted travel time: base duration / traffic speed factor * weather delay
+  const conditionEta = Number(
+    ((baseMin / avgSpeedFactor) * trafficFactor * weatherFactor).toFixed(1)
+  );
+  const closurePenalty = hitClosure ? 999 : 0;
+
+  return {
+    etaMinutes: hitClosure ? Number((conditionEta * 1.6).toFixed(1)) : conditionEta,
+    hitClosure,
+    heavySegments,
+    penaltyCost: conditionEta + closurePenalty
+  };
+}
+
+/**
  * Pure route anti-flap comparator.
  * Returns the previous route unless a road closure blocks it or the new route is meaningfully faster.
  */
@@ -121,8 +198,79 @@ export function selectStableRoute(
 }
 
 /**
- * Synchronous deterministic route estimate used by the optimizer, simulation tick, and fallback mode.
- * Applies closure detours, traffic/weather multipliers, and anti-flap stability.
+ * Scores all candidate road routes under current traffic, weather, and closures,
+ * picks the shortest condition-weighted path, and applies anti-flap hysteresis.
+ */
+export function selectOptimalConditionRoute(
+  candidates: RouteCandidate[],
+  options: RouteOptions
+): RouteEstimate {
+  const evaluated = candidates.map((cand, idx) => {
+    const key = `${cand.distanceKm.toFixed(2)}-${cand.coordinates.length}-${idx}`;
+    const scored = scoreRouteUnderConditions(
+      cand,
+      key,
+      options.closures,
+      options.trafficFactor,
+      options.weatherFactor
+    );
+    return { cand, scored };
+  });
+
+  evaluated.sort((a, b) => a.scored.penaltyCost - b.scored.penaltyCost);
+  const best = evaluated[0];
+  const avoidedClosure = evaluated.some((e, idx) => idx > 0 && e.scored.hitClosure !== null) && !best.scored.hitClosure;
+
+  const rejectedAlternatives = evaluated.slice(1).map((e) => ({
+    distanceKm: Number(e.cand.distanceKm.toFixed(2)),
+    etaMinutes: e.scored.etaMinutes,
+    reason: e.scored.hitClosure
+      ? `Blocked by closure (${e.scored.hitClosure.label})`
+      : `Slower under current traffic/weather (${e.scored.etaMinutes.toFixed(1)} min, ${e.scored.heavySegments} congested segs)`,
+    coordinates: e.cand.coordinates
+  }));
+
+  const condNote = `Fastest of ${evaluated.length} route option(s): ${best.scored.etaMinutes.toFixed(
+    1
+  )} min (${best.cand.distanceKm.toFixed(1)} km) under traffic ${options.trafficFactor}x, weather ${options.weatherFactor}x${
+    avoidedClosure ? ' — avoided active road closure' : ''
+  }.`;
+
+  const bestEstimate: RouteEstimate = {
+    distanceKm: Number(best.cand.distanceKm.toFixed(2)),
+    etaMinutes: best.scored.etaMinutes,
+    source: best.cand.source,
+    coordinates: best.cand.coordinates,
+    alternativesChecked: evaluated.length,
+    avoidedClosure,
+    optimizationReason: condNote,
+    fromLabel: options.fromLabel,
+    toLabel: options.toLabel,
+    rejectedAlternatives,
+    note: condNote
+  };
+
+  if (options.previousRoute) {
+    const prevBlocked = Boolean(polylineHitsClosure(options.previousRoute.coordinates, options.closures));
+    const stable = selectStableRoute(
+      bestEstimate,
+      options.previousRoute,
+      prevBlocked,
+      options.antiFlapMinGainMinutes ?? 1.2
+    );
+    return {
+      ...stable.route,
+      optimizationReason: stable.switched ? condNote : stable.reason,
+      fromLabel: options.fromLabel ?? stable.route.fromLabel,
+      toLabel: options.toLabel ?? stable.route.toLabel
+    };
+  }
+
+  return bestEstimate;
+}
+
+/**
+ * Synchronous deterministic route estimate used by optimizer/fallback mode.
  */
 export function computeRouteSync(
   fromLat: number,
@@ -139,28 +287,44 @@ export function computeRouteSync(
     options.trafficFactor,
     options.weatherFactor
   );
-  const closure = isRouteAffectedByClosure(fromLat, fromLng, toLat, toLng, options.closures);
-  const candidate: RouteEstimate = closure
-    ? {
-        ...base,
-        distanceKm: Number((base.distanceKm * 1.45).toFixed(2)),
-        etaMinutes: Number((base.etaMinutes * 1.55).toFixed(1)),
-        note: `Straight-line fallback with detour around closure: ${closure.label}.`
-      }
-    : base;
+  const hit = isRouteAffectedByClosure(fromLat, fromLng, toLat, toLng, options.closures);
 
-  const { route } = selectStableRoute(
-    candidate,
-    options.previousRoute,
-    Boolean(closure && options.previousRoute),
-    options.antiFlapMinGainMinutes ?? 1.2
-  );
-  return route;
+  // Build straight vs perpendicular closure-avoiding detour candidate so even offline fallback picks a detour
+  const candidates: RouteCandidate[] = [
+    {
+      distanceKm: base.distanceKm,
+      baseDurationMin: base.etaMinutes / Math.max(0.5, options.trafficFactor * options.weatherFactor),
+      source: 'straight-line-fallback',
+      coordinates: base.coordinates
+    }
+  ];
+
+  if (hit) {
+    const dLat = toLat - fromLat;
+    const dLng = toLng - fromLng;
+    const len = Math.max(1e-6, Math.hypot(dLat, dLng));
+    const offsetDeg = (hit.radiusMeters + 320) / 111320;
+    const viaLat = hit.latitude + (-dLng / len) * offsetDeg;
+    const viaLng = hit.longitude + (dLat / len) * offsetDeg;
+    candidates.push({
+      distanceKm: Number((base.distanceKm * 1.18).toFixed(2)),
+      baseDurationMin: (base.etaMinutes * 1.18) / Math.max(0.5, options.trafficFactor * options.weatherFactor),
+      source: 'straight-line-fallback',
+      coordinates: [
+        [fromLat, fromLng],
+        [Number(viaLat.toFixed(5)), Number(viaLng.toFixed(5))],
+        [toLat, toLng]
+      ]
+    });
+  }
+
+  return selectOptimalConditionRoute(candidates, options);
 }
 
 /**
- * Async road-routing fetcher honoring OSRM public demo rate limits (<= 1 req/s) and caching.
- * Falls back cleanly to clearly labelled straight-line estimates on errors, timeouts, or outages.
+ * Async road-routing fetcher requesting multiple alternative real routes from OSRM (`alternatives=3`),
+ * adding closure-avoidance detour waypoints when needed, scoring every route against live conditions
+ * (traffic, weather, closures), and honoring OSRM's <= 1 req/s usage policy + localStorage cache.
  */
 export async function fetchRoadRoute(
   fromLat: number,
@@ -174,7 +338,7 @@ export async function fetchRoadRoute(
     return {
       ...fb,
       source: 'straight-line-fallback',
-      note: 'Routing service unavailable — straight-line estimate (fallback).'
+      note: `Routing service unavailable — straight-line estimate (fallback). ${fb.optimizationReason ?? ''}`
     };
   }
 
@@ -190,12 +354,15 @@ export async function fetchRoadRoute(
   );
   const cached = routeCache.get(key);
   if (cached && Date.now() - cached.savedAt < CACHE_TTL_MS) {
-    return { ...cached.value, source: 'cached' };
+    return {
+      ...cached.value,
+      source: 'cached',
+      fromLabel: options.fromLabel ?? cached.value.fromLabel,
+      toLabel: options.toLabel ?? cached.value.toLabel
+    };
   }
 
-  const closure = isRouteAffectedByClosure(fromLat, fromLng, toLat, toLng, options.closures);
   const now = Date.now();
-  // Enforce <= 1 req/s for public OSRM demo server compliance
   if (now - lastExternalCallMs < 1050) {
     return computeRouteSync(fromLat, fromLng, toLat, toLng, options);
   }
@@ -208,7 +375,7 @@ export async function fetchRoadRoute(
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), 3800);
 
     if (orsKey && (options.provider === 'ors' || options.provider === 'auto' || !options.provider)) {
       const resp = await fetch('https://api.openrouteservice.org/v2/directions/driving-car/geojson', {
@@ -222,7 +389,8 @@ export async function fetchRoadRoute(
           coordinates: [
             [fromLng, fromLat],
             [toLng, toLat]
-          ]
+          ],
+          alternative_routes: { target_count: 2 }
         })
       });
       clearTimeout(timer);
@@ -233,25 +401,21 @@ export async function fetchRoadRoute(
             geometry: { coordinates: Array<[number, number]> };
           }>;
         };
-        const feat = data.features?.[0];
-        if (feat) {
-          const detourMult = closure ? 1.35 : 1.0;
-          const result: RouteEstimate = {
-            distanceKm: Number(((feat.properties.summary.distance / 1000) * detourMult).toFixed(2)),
-            etaMinutes: Number(
-              ((feat.properties.summary.duration / 60) * options.trafficFactor * options.weatherFactor * detourMult).toFixed(1)
-            ),
-            source: 'ors',
-            coordinates: feat.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
-            note: closure ? `Road closure penalty applied: ${closure.label}.` : 'openrouteservice road route.'
-          };
-          routeCache.set(key, { value: result, savedAt: Date.now() });
+        const candidates: RouteCandidate[] = (data.features ?? []).map((feat) => ({
+          distanceKm: feat.properties.summary.distance / 1000,
+          baseDurationMin: feat.properties.summary.duration / 60,
+          source: 'ors',
+          coordinates: feat.geometry.coordinates.map(([lng, lat]) => [lat, lng])
+        }));
+        if (candidates.length > 0) {
+          const best = selectOptimalConditionRoute(candidates, options);
+          routeCache.set(key, { value: best, savedAt: Date.now() });
           persistCache();
-          return result;
+          return best;
         }
       }
     } else {
-      const url = `https://router.project-osrm.org/route/v1/driving/${fromLng},${fromLat};${toLng},${toLat}?overview=full&geometries=geojson`;
+      const url = `https://router.project-osrm.org/route/v1/driving/${fromLng},${fromLat};${toLng},${toLat}?overview=full&geometries=geojson&alternatives=3`;
       const resp = await fetch(url, { signal: controller.signal });
       clearTimeout(timer);
       if (resp.ok) {
@@ -262,23 +426,57 @@ export async function fetchRoadRoute(
             geometry: { coordinates: Array<[number, number]> };
           }>;
         };
-        const r = data.routes?.[0];
-        if (r) {
-          const detourMult = closure ? 1.35 : 1.0;
-          const result: RouteEstimate = {
-            distanceKm: Number(((r.distance / 1000) * detourMult).toFixed(2)),
-            etaMinutes: Number(
-              ((r.duration / 60) * options.trafficFactor * options.weatherFactor * detourMult).toFixed(1)
-            ),
-            source: 'osrm',
-            coordinates: r.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
-            note: closure
-              ? `OSRM demo route with simulated closure penalty: ${closure.label}.`
-              : 'OSRM public demo route (cached; no SLA).'
-          };
-          routeCache.set(key, { value: result, savedAt: Date.now() });
+        const candidates: RouteCandidate[] = (data.routes ?? []).map((r) => ({
+          distanceKm: r.distance / 1000,
+          baseDurationMin: r.duration / 60,
+          source: 'osrm',
+          coordinates: r.geometry.coordinates.map(([lng, lat]) => [lat, lng])
+        }));
+
+        // If every OSRM candidate passes through an active road closure, synthesize a clear detour waypoint!
+        const allBlocked =
+          candidates.length > 0 &&
+          candidates.every((c) => polylineHitsClosure(c.coordinates, options.closures) !== null);
+        if (allBlocked) {
+          const blockedBy = polylineHitsClosure(candidates[0].coordinates, options.closures)!;
+          const dLat = toLat - fromLat;
+          const dLng = toLng - fromLng;
+          const len = Math.max(1e-6, Math.hypot(dLat, dLng));
+          const offsetDeg = (blockedBy.radiusMeters + 450) / 111320;
+          const viaLat = blockedBy.latitude + (-dLng / len) * offsetDeg;
+          const viaLng = blockedBy.longitude + (dLat / len) * offsetDeg;
+          const detourUrl = `https://router.project-osrm.org/route/v1/driving/${fromLng},${fromLat};${viaLng.toFixed(5)},${viaLat.toFixed(5)};${toLng},${toLat}?overview=full&geometries=geojson`;
+          try {
+            lastExternalCallMs = Date.now();
+            const dResp = await fetch(detourUrl);
+            if (dResp.ok) {
+              const dData = (await dResp.json()) as {
+                routes?: Array<{
+                  distance: number;
+                  duration: number;
+                  geometry: { coordinates: Array<[number, number]> };
+                }>;
+              };
+              const dRoute = dData.routes?.[0];
+              if (dRoute) {
+                candidates.push({
+                  distanceKm: dRoute.distance / 1000,
+                  baseDurationMin: dRoute.duration / 60,
+                  source: 'osrm',
+                  coordinates: dRoute.geometry.coordinates.map(([lng, lat]) => [lat, lng])
+                });
+              }
+            }
+          } catch {
+            // Keep initial candidates if detour subcall fails
+          }
+        }
+
+        if (candidates.length > 0) {
+          const best = selectOptimalConditionRoute(candidates, options);
+          routeCache.set(key, { value: best, savedAt: Date.now() });
           persistCache();
-          return result;
+          return best;
         }
       }
     }
@@ -290,7 +488,6 @@ export async function fetchRoadRoute(
 }
 
 // Priority queue ensuring <= 1 external request per 1.08 s (strict OSRM public demo compliance)
-// Active ambulance/police routes (`high`) jump ahead of background traffic corridor geometry (`normal`).
 interface QueuedTask {
   priority: 'high' | 'normal';
   run: () => Promise<void>;
@@ -343,7 +540,12 @@ export function fetchRoadRouteQueued(
   );
   const cached = routeCache.get(key);
   if (cached && Date.now() - cached.savedAt < CACHE_TTL_MS) {
-    return Promise.resolve({ ...cached.value, source: 'cached' });
+    return Promise.resolve({
+      ...cached.value,
+      source: 'cached',
+      fromLabel: options.fromLabel ?? cached.value.fromLabel,
+      toLabel: options.toLabel ?? cached.value.toLabel
+    });
   }
 
   return new Promise<RouteEstimate>((resolve, reject) => {

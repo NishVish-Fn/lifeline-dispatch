@@ -14,7 +14,7 @@ import {
   solveHungarian
 } from '../hungarian';
 import { chooseHospital, findPotentialDuplicates } from '../recommend';
-import { selectStableRoute } from '../routing';
+import { polylineHitsClosure, selectOptimalConditionRoute, selectStableRoute } from '../routing';
 import { moveAlongPolyline, resolveJunctionConflict } from '../simulation';
 import {
   checkReportRateLimit,
@@ -314,6 +314,53 @@ describe('Extreme cases, routing stability, junction conflicts & benchmark', () 
     expect(selectStableRoute(slightlyFaster, prev, false, 1.2).switched).toBe(false);
     expect(selectStableRoute(muchFaster, prev, false, 1.2).switched).toBe(true);
     expect(selectStableRoute(slightlyFaster, prev, true, 1.2).switched).toBe(true);
+  });
+
+  it('chooses the fastest condition-weighted route and avoids blocked road closures', () => {
+    const closure = {
+      id: 'CLR-TEST',
+      label: 'Blocked bridge',
+      latitude: 12.97,
+      longitude: 77.64,
+      radiusMeters: 300,
+      active: true
+    };
+    const blockedShort = {
+      distanceKm: 2.1,
+      baseDurationMin: 4.0,
+      source: 'osrm' as const,
+      coordinates: [
+        [12.97, 77.635] as [number, number],
+        [12.97, 77.64] as [number, number],
+        [12.97, 77.645] as [number, number]
+      ]
+    };
+    const clearDetour = {
+      distanceKm: 2.9,
+      baseDurationMin: 5.5,
+      source: 'osrm' as const,
+      coordinates: [
+        [12.97, 77.635] as [number, number],
+        [12.976, 77.64] as [number, number],
+        [12.97, 77.645] as [number, number]
+      ]
+    };
+
+    expect(polylineHitsClosure(blockedShort.coordinates, [closure])?.id).toBe('CLR-TEST');
+    expect(polylineHitsClosure(clearDetour.coordinates, [closure])).toBeNull();
+
+    const chosen = selectOptimalConditionRoute([blockedShort, clearDetour], {
+      closures: [closure],
+      trafficFactor: 1.35,
+      weatherFactor: 1.25,
+      fromLabel: 'Indiranagar ALS 1',
+      toLabel: 'Indiranagar Trauma (Demo)'
+    });
+    expect(chosen.distanceKm).toBeCloseTo(2.9, 1);
+    expect(chosen.avoidedClosure).toBe(true);
+    expect(chosen.rejectedAlternatives).toHaveLength(1);
+    expect(chosen.fromLabel).toBe('Indiranagar ALS 1');
+    expect(chosen.toLabel).toBe('Indiranagar Trauma (Demo)');
   });
 
   it('resolves junction conflicts by dispatch level then arrival time', () => {

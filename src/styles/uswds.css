@@ -585,6 +585,52 @@ textarea {
   border-radius: var(--radius);
 }
 
+.map-trips-overlay {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  z-index: 600;
+  max-width: 390px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--color-border-strong);
+  border-left: 4px solid var(--color-navy-deep);
+  border-radius: var(--radius);
+  padding: 7px 10px;
+  font-size: 11.5px;
+  color: var(--color-ink);
+}
+
+.map-trips-overlay-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-navy-deep);
+  margin-bottom: 4px;
+}
+
+.map-trip-row {
+  padding: 4px 0;
+  border-top: 1px solid var(--color-border-light);
+}
+
+.map-trip-row:first-of-type {
+  border-top: none;
+  padding-top: 0;
+}
+
+.ll-origin-pin {
+  background: #ffffff;
+  color: #162e51;
+  border: 1.5px solid #162e51;
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 2px;
+  white-space: nowrap;
+}
+
 /* Crisp directional rotating vehicle SVG markers */
 .ll-veh-wrap {
   position: relative;

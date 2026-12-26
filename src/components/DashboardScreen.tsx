@@ -17,7 +17,7 @@ import type {
   RoadClosure,
   RouteEstimate
 } from '../types/domain';
-import { LiveMap, type ActiveUnitRouteState, type LoadedCorridor } from './LiveMap';
+import { LiveMap, type ActiveUnitRouteState, type LoadedCorridor, type UnitOriginPoint } from './LiveMap';
 
 type QueueFilter = 'ALL' | 'D1' | 'D2' | 'D3' | 'PENDING';
 const LEVEL_WEIGHT: Record<DispatchLevel, number> = { D1: 3, D2: 2, D3: 1 };
@@ -28,6 +28,7 @@ interface DashboardScreenProps {
   triageById: Record<string, TriageResult>;
   levelsById: Record<string, DispatchLevel>;
   units: DispatchUnit[];
+  unitOrigins: Record<string, UnitOriginPoint>;
   activeUnitRoutes: Record<string, ActiveUnitRouteState>;
   selectedRecRoutes: {
     units: Record<string, RouteEstimate>;
@@ -67,6 +68,7 @@ export function DashboardScreen({
   triageById,
   levelsById,
   units,
+  unitOrigins,
   activeUnitRoutes,
   selectedRecRoutes,
   trafficCorridors,
@@ -411,6 +413,7 @@ export function DashboardScreen({
           selectedIncidentId={selectedIncident.incidentId}
           onSelectIncident={onSelectIncident}
           units={units}
+          unitOrigins={unitOrigins}
           activeUnitRoutes={activeUnitRoutes}
           selectedRecRoutes={selectedRecRoutes}
           trafficCorridors={trafficCorridors}
@@ -596,6 +599,14 @@ export function DashboardScreen({
               </p>
             ) : (
               selectedRecommendation.units.map((uRec) => {
+                const fetched = selectedRecRoutes.units[uRec.unit.unitId];
+                const activeR = activeUnitRoutes[uRec.unit.unitId]?.route;
+                const displayRoute = activeR ?? fetched ?? uRec.route;
+                const originLabel = unitOrigins[uRec.unit.unitId]?.label ?? `${uRec.unit.label} (${uRec.unit.homeZone})`;
+                const destHospName =
+                  hospitals.find((h) => h.hospitalId === selectedState.recommendedHospitalId)?.shortName ??
+                  selectedRecommendation.hospital?.hospital.shortName ??
+                  'TBD';
                 const sameZoneCount = units.filter(
                   (o) =>
                     o.status === 'available' &&
@@ -607,9 +618,9 @@ export function DashboardScreen({
                   mlModel,
                   uRec.unit,
                   selectedTriage.level,
-                  uRec.route,
+                  displayRoute,
                   sameZoneCount,
-                  Boolean(uRec.route.note?.includes('Detour')),
+                  Boolean(displayRoute.avoidedClosure || displayRoute.note?.includes('Detour')),
                   nowMs
                 );
                 return (
@@ -618,10 +629,18 @@ export function DashboardScreen({
                       <span className="rec-unit-name">{uRec.unit.callSign}</span>
                       <div className="action-row" style={{ gap: 4 }}>
                         <span className="badge badge-green tabular">ML {mlUnit.suitabilityScore}/100</span>
-                        <span className="badge badge-navy tabular">ETA {uRec.route.etaMinutes.toFixed(1)} min</span>
+                        <span className="badge badge-navy tabular">ETA {displayRoute.etaMinutes.toFixed(1)} min</span>
                       </div>
                     </div>
-                    <div className="rec-role">{uRec.roleLabel} · {uRec.unit.homeZone}</div>
+                    <div className="rec-role">
+                      <strong>From:</strong> {originLabel} → <strong>Scene:</strong> {selectedIncident.incidentId} →{' '}
+                      <strong>Hospital:</strong> {destHospName}
+                    </div>
+                    {displayRoute.optimizationReason && (
+                      <div style={{ fontSize: 11.5, color: '#162e51', marginTop: 4, fontWeight: 600 }}>
+                        {displayRoute.optimizationReason}
+                      </div>
+                    )}
                     <ul className="rec-reasons">
                       {uRec.reasons.map((r, i) => <li key={i}>{r}</li>)}
                     </ul>
@@ -638,20 +657,29 @@ export function DashboardScreen({
                 No destination recommended until location and dispatch level require transport.
               </p>
             ) : (
-              <div className="rec-item" style={{ marginBottom: 0 }}>
-                <div className="rec-item-head">
-                  <span className="rec-unit-name">{selectedRecommendation.hospital.hospital.name}</span>
-                  <span className="badge badge-green tabular">ETA {selectedRecommendation.hospital.route.etaMinutes.toFixed(1)} min</span>
-                </div>
-                <div className="rec-role">
-                  Level {selectedRecommendation.hospital.hospital.traumaLevel} · ED beds free:{' '}
-                  {Math.max(
-                    0,
-                    selectedRecommendation.hospital.hospital.emergencyBeds -
-                      selectedRecommendation.hospital.hospital.reservedEmergencyBeds
-                  )}{' '}
-                  · Updated {selectedRecommendation.hospital.readinessAgeMinutes} min ago
-                </div>
+              (() => {
+                const hospRoute = selectedRecRoutes.hospital ?? selectedRecommendation.hospital.route;
+                return (
+                  <div className="rec-item" style={{ marginBottom: 0 }}>
+                    <div className="rec-item-head">
+                      <span className="rec-unit-name">{selectedRecommendation.hospital.hospital.name}</span>
+                      <span className="badge badge-green tabular">ETA {hospRoute.etaMinutes.toFixed(1)} min</span>
+                    </div>
+                    <div className="rec-role">
+                      <strong>From scene:</strong> {selectedIncident.incidentId} → <strong>To:</strong>{' '}
+                      {selectedRecommendation.hospital.hospital.shortName} · Level{' '}
+                      {selectedRecommendation.hospital.hospital.traumaLevel} · ED beds free:{' '}
+                      {Math.max(
+                        0,
+                        selectedRecommendation.hospital.hospital.emergencyBeds -
+                          selectedRecommendation.hospital.hospital.reservedEmergencyBeds
+                      )}
+                    </div>
+                    {hospRoute.optimizationReason && (
+                      <div style={{ fontSize: 11.5, color: '#162e51', marginTop: 4, fontWeight: 600 }}>
+                        {hospRoute.optimizationReason}
+                      </div>
+                    )}
                 <div className="queue-flags" style={{ marginTop: 6 }}>
                   {selectedRecommendation.hospital.matchedCapabilities.map((c) => (
                     <span key={c} className="badge badge-green">{c}</span>
@@ -675,6 +703,8 @@ export function DashboardScreen({
                   <div key={idx} className="alert-box alert-box-amber" style={{ marginTop: 8, marginBottom: 0 }}>{w}</div>
                 ))}
               </div>
+                );
+              })()
             )}
           </div>
 

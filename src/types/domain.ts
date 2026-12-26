@@ -120,6 +120,17 @@ export interface RouteEstimate {
   source: 'osrm' | 'ors' | 'straight-line-fallback' | 'cached';
   coordinates: Array<[number, number]>;
   note?: string;
+  alternativesChecked?: number;
+  avoidedClosure?: boolean;
+  optimizationReason?: string;
+  fromLabel?: string;
+  toLabel?: string;
+  rejectedAlternatives?: Array<{
+    distanceKm: number;
+    etaMinutes: number;
+    reason: string;
+    coordinates: Array<[number, number]>;
+  }>;
 }
 
 export interface UnitRecommendation {

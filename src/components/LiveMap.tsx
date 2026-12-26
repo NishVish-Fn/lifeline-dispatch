@@ -37,6 +37,12 @@ export interface LoadedCorridor {
   source: RouteEstimate['source'];
 }
 
+export interface UnitOriginPoint {
+  lat: number;
+  lng: number;
+  label: string;
+}
+
 interface LiveMapProps {
   incidents: AppIncident[];
   dispatchStates: Record<string, IncidentDispatchState>;
@@ -44,6 +50,7 @@ interface LiveMapProps {
   selectedIncidentId: string | null;
   onSelectIncident: (id: string) => void;
   units: DispatchUnit[];
+  unitOrigins: Record<string, UnitOriginPoint>;
   activeUnitRoutes: Record<string, ActiveUnitRouteState>;
   selectedRecRoutes: {
     units: Record<string, RouteEstimate>;
@@ -163,10 +170,12 @@ function samplePolylineAtDist(
 
 export function LiveMap({
   incidents,
+  dispatchStates,
   levelsById,
   selectedIncidentId,
   onSelectIncident,
   units,
+  unitOrigins,
   activeUnitRoutes,
   selectedRecRoutes,
   trafficCorridors,
@@ -501,16 +510,44 @@ export function LiveMap({
         .addTo(layerGroup);
     }
 
-    // Active unit route ahead (navigation style)
+    // Active unit route ahead (navigation style) + rejected alternatives + origin markers
     for (const u of units) {
       if (
-        (u.status !== 'en_route' && u.status !== 'assigned' && u.status !== 'transporting') ||
+        (u.status !== 'en_route' && u.status !== 'assigned' && u.status !== 'transporting' && u.status !== 'on_scene') ||
         !u.activeIncidentId
       ) {
         continue;
       }
+      const origin = unitOrigins[u.unitId];
+      if (origin) {
+        L.marker([origin.lat, origin.lng], {
+          icon: L.divIcon({
+            className: '',
+            html: `<div class="ll-origin-pin">From: ${u.unitId}</div>`,
+            iconSize: [74, 18],
+            iconAnchor: [37, 9]
+          }),
+          zIndexOffset: 220
+        })
+          .bindTooltip(`Origin: ${origin.label} (${u.callSign})`)
+          .addTo(layerGroup);
+      }
+
       const active = activeUnitRoutes[u.unitId];
       if (!active || active.route.coordinates.length < 2) continue;
+
+      // Rejected alternative paths (dotted slate line so user sees why the optimal route won)
+      for (const alt of active.route.rejectedAlternatives ?? []) {
+        if (alt.coordinates.length < 2) continue;
+        L.polyline(alt.coordinates, {
+          color: '#5f6368',
+          weight: 2.5,
+          dashArray: '4, 6',
+          opacity: 0.55
+        })
+          .bindTooltip(`Rejected alternative (${alt.distanceKm} km, ${alt.etaMinutes} min): ${alt.reason}`)
+          .addTo(layerGroup);
+      }
 
       const coords = active.route.coordinates;
       const isFallback = active.route.source === 'straight-line-fallback';
@@ -581,6 +618,17 @@ export function LiveMap({
         const fetched = selectedRecRoutes.units[uRec.unit.unitId];
         const route = fetched ?? uRec.route;
         const isFallback = route.source === 'straight-line-fallback';
+        for (const alt of route.rejectedAlternatives ?? []) {
+          if (alt.coordinates.length < 2) continue;
+          L.polyline(alt.coordinates, {
+            color: '#5f6368',
+            weight: 2,
+            dashArray: '3, 6',
+            opacity: 0.5
+          })
+            .bindTooltip(`Alternative (${alt.distanceKm} km, ${alt.etaMinutes} min): ${alt.reason}`)
+            .addTo(layerGroup);
+        }
         L.polyline(route.coordinates, {
           color: '#1a73e8',
           weight: isFallback ? 2.5 : 4.5,
@@ -589,13 +637,24 @@ export function LiveMap({
           lineCap: 'round'
         })
           .bindTooltip(
-            `Recommended ${uRec.unit.callSign}: ${route.etaMinutes.toFixed(1)} min (${route.distanceKm.toFixed(1)} km)`
+            `Recommended ${uRec.unit.callSign}: ${route.etaMinutes.toFixed(1)} min (${route.distanceKm.toFixed(1)} km) · ${route.optimizationReason ?? ''}`
           )
           .addTo(layerGroup);
       }
       if (selectedRecommendation.hospital) {
         const route = selectedRecRoutes.hospital ?? selectedRecommendation.hospital.route;
         const isFallback = route.source === 'straight-line-fallback';
+        for (const alt of route.rejectedAlternatives ?? []) {
+          if (alt.coordinates.length < 2) continue;
+          L.polyline(alt.coordinates, {
+            color: '#5f6368',
+            weight: 2,
+            dashArray: '3, 6',
+            opacity: 0.5
+          })
+            .bindTooltip(`Hospital alt (${alt.distanceKm} km, ${alt.etaMinutes} min): ${alt.reason}`)
+            .addTo(layerGroup);
+        }
         L.polyline(route.coordinates, {
           color: '#188038',
           weight: isFallback ? 2.5 : 4.5,
@@ -604,22 +663,33 @@ export function LiveMap({
           lineCap: 'round'
         })
           .bindTooltip(
-            `To ${selectedRecommendation.hospital.hospital.shortName}: ${route.etaMinutes.toFixed(1)} min`
+            `To ${selectedRecommendation.hospital.hospital.shortName}: ${route.etaMinutes.toFixed(1)} min (${route.optimizationReason ?? ''})`
           )
           .addTo(layerGroup);
       }
     }
 
-    // Hospitals (clean compact pins)
+    // Hospitals (highlight active transport/recommended destinations clearly with short name)
+    const activeHospitalIds = new Set(
+      units
+        .filter((u) => u.activeIncidentId)
+        .map((u) => dispatchStates[u.activeIncidentId!]?.recommendedHospitalId)
+        .filter(Boolean)
+    );
+    if (selectedRecommendation?.hospital) {
+      activeHospitalIds.add(selectedRecommendation.hospital.hospital.hospitalId);
+    }
+
     for (const h of hospitals) {
       const readinessAgeMin = Math.round((nowMs - h.readinessUpdatedAt) / 60000);
       const isWarn = !h.accepting || readinessAgeMin > 30;
       const freeBeds = Math.max(0, h.emergencyBeds - h.reservedEmergencyBeds);
+      const isDest = activeHospitalIds.has(h.hospitalId);
       const icon = L.divIcon({
         className: '',
-        html: `<div class="ll-hosp-pin ${isWarn ? 'is-warn' : ''}">H<span>${freeBeds}</span></div>`,
-        iconSize: [38, 22],
-        iconAnchor: [19, 11]
+        html: `<div class="ll-hosp-pin ${isWarn ? 'is-warn' : ''}">${isDest ? `TO ${h.shortName.replace(' (Demo)', '')} · ` : ''}H<span>${freeBeds}</span></div>`,
+        iconSize: [isDest ? 148 : 38, 22],
+        iconAnchor: [isDest ? 74 : 19, 11]
       });
       L.marker([h.latitude, h.longitude], { icon, zIndexOffset: 250 })
         .bindTooltip(
@@ -675,10 +745,12 @@ export function LiveMap({
     }
   }, [
     incidents,
+    dispatchStates,
     levelsById,
     selectedIncidentId,
     onSelectIncident,
     units,
+    unitOrigins,
     activeUnitRoutes,
     selectedRecRoutes,
     showTrafficLayer,
@@ -705,6 +777,12 @@ export function LiveMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedIncidentId]);
 
+  const activeTrips = units.filter(
+    (u) =>
+      u.activeIncidentId &&
+      (u.status === 'assigned' || u.status === 'en_route' || u.status === 'on_scene' || u.status === 'transporting')
+  );
+
   return (
     <div style={{ position: 'relative', flex: 1, display: 'flex', minHeight: 0 }}>
       <div
@@ -728,6 +806,30 @@ export function LiveMap({
           OSM raw
         </button>
       </div>
+
+      {activeTrips.length > 0 && (
+        <div className="map-trips-overlay" aria-label="Active vehicle origin and hospital destinations">
+          <div className="map-trips-overlay-title">Active routes (From → Scene → Hospital)</div>
+          {activeTrips.map((u) => {
+            const origin = unitOrigins[u.unitId];
+            const ds = dispatchStates[u.activeIncidentId!];
+            const destHosp = hospitals.find((h) => h.hospitalId === ds?.recommendedHospitalId);
+            const activeR = activeUnitRoutes[u.unitId];
+            return (
+              <div key={u.unitId} className="map-trip-row">
+                <div>
+                  <strong>{u.callSign}</strong> ({u.status.replace('_', ' ')})
+                  {activeR ? ` · ${activeR.speedKmh.toFixed(0)} km/h · ${activeR.route.etaMinutes} min` : ''}
+                </div>
+                <div style={{ color: '#4a535e' }}>
+                  <strong>From:</strong> {origin?.label ?? u.label} → <strong>{u.activeIncidentId}</strong> →{' '}
+                  <strong>To:</strong> {destHosp?.shortName ?? 'TBD'}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

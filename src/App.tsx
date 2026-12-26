@@ -36,7 +36,11 @@ import type {
   TriageAnswers
 } from './types/domain';
 import { DashboardScreen } from './components/DashboardScreen';
-import { type ActiveUnitRouteState, type LoadedCorridor } from './components/LiveMap';
+import {
+  type ActiveUnitRouteState,
+  type LoadedCorridor,
+  type UnitOriginPoint
+} from './components/LiveMap';
 import { HospitalsScreen } from './components/HospitalsScreen';
 import { LoginScreen, type SessionUser } from './components/LoginScreen';
 import { MetricsScreen } from './components/MetricsScreen';
@@ -94,6 +98,15 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // Real road route states (fetched via queued OSRM / ORS / fallback)
+  const [unitOrigins, setUnitOrigins] = useState<Record<string, UnitOriginPoint>>(() => {
+    const origins: Record<string, UnitOriginPoint> = {};
+    for (const u of initialSeed.units) {
+      if (u.activeIncidentId) {
+        origins[u.unitId] = { lat: u.latitude, lng: u.longitude, label: `${u.label} (${u.homeZone})` };
+      }
+    }
+    return origins;
+  });
   const [activeUnitRoutes, setActiveUnitRoutes] = useState<Record<string, ActiveUnitRouteState>>({});
   const activeUnitRoutesRef = useRef<Record<string, ActiveUnitRouteState>>({});
   const inFlightUnitRouteKeysRef = useRef<Set<string>>(new Set());
@@ -186,12 +199,22 @@ export function App() {
       if (inFlightUnitRouteKeysRef.current.has(targetKey)) continue;
       inFlightUnitRouteKeysRef.current.add(targetKey);
 
+      const prevRoute = activeUnitRoutesRef.current[u.unitId]?.route ?? null;
+      const originLabel = unitOrigins[u.unitId]?.label ?? `${u.label} (${u.homeZone})`;
+      const toLabel =
+        u.status === 'transporting'
+          ? hosp?.shortName ?? 'Hospital'
+          : `${u.activeIncidentId} scene`;
+
       void fetchRoadRouteQueued(u.latitude, u.longitude, destLat, destLng, {
         closures,
         trafficFactor,
         weatherFactor,
         routingServiceDown,
-        priority: 'high'
+        priority: 'high',
+        previousRoute: prevRoute,
+        fromLabel: u.status === 'transporting' ? `${u.activeIncidentId} scene` : originLabel,
+        toLabel
       }).then((route) => {
         inFlightUnitRouteKeysRef.current.delete(targetKey);
         const stateObj: ActiveUnitRouteState = {
@@ -557,7 +580,21 @@ export function App() {
     setDispatchStates(res.next.dispatchStates);
     setAuditLog(res.next.auditLog);
     setProcessedKeys(res.next.processedKeys);
+    captureUnitOrigins(unitIds);
     setToast(`Dispatched ${unitIds.join(', ')} to ${incidentId} (atomic transaction logged).`);
+  };
+
+  const captureUnitOrigins = (unitIds: string[]) => {
+    setUnitOrigins((prev) => {
+      const next = { ...prev };
+      for (const uid of unitIds) {
+        const u = unitsRef.current.find((x) => x.unitId === uid);
+        if (u && !next[uid]) {
+          next[uid] = { lat: u.latitude, lng: u.longitude, label: `${u.label} (${u.homeZone})` };
+        }
+      }
+      return next;
+    });
   };
 
   const handleOverrideDispatch = (incidentId: string, unitId: string, reasonCode: string, note: string) => {
@@ -587,6 +624,7 @@ export function App() {
     setDispatchStates(res.next.dispatchStates);
     setAuditLog(res.next.auditLog);
     setProcessedKeys(res.next.processedKeys);
+    captureUnitOrigins([unitId]);
     setToast(`Override logged and ${unitId} assigned to ${incidentId}.`);
   };
 
@@ -671,6 +709,7 @@ export function App() {
       setDispatchStates(snap.dispatchStates);
       setAuditLog(snap.auditLog);
       setProcessedKeys(snap.processedKeys);
+      captureUnitOrigins(snap.units.filter((u) => u.activeIncidentId).map((u) => u.unitId));
       setToast(
         `ML Auto-Dispatch assigned ${dispatchedCount} incident(s) using ${mlModel.cv.k}-fold CV model (${(mlModel.cv.meanAccuracy * 100).toFixed(1)}% acc).`
       );
@@ -762,6 +801,7 @@ export function App() {
     setDispatchStates(snap.dispatchStates);
     setAuditLog(snap.auditLog);
     setProcessedKeys(snap.processedKeys);
+    captureUnitOrigins(hungarianPlan.map((p) => p.unitId).filter((x): x is string => Boolean(x)));
     setHungarianPlan([]);
     setToast(`Applied ${applied} Hungarian assignment(s) atomically.`);
   };
@@ -907,6 +947,11 @@ export function App() {
     setActiveUnitRoutes({});
     inFlightUnitRouteKeysRef.current.clear();
     onSceneTicksRef.current = {};
+    const freshOrigins: Record<string, UnitOriginPoint> = {};
+    for (const u of loaded.units) {
+      if (u.activeIncidentId) freshOrigins[u.unitId] = { lat: u.latitude, lng: u.longitude, label: `${u.label} (${u.homeZone})` };
+    }
+    setUnitOrigins(freshOrigins);
     setSelectedRecRoutes({ units: {}, hospital: null });
     setSelectedIncidentId(loaded.incidents[0]?.incidentId ?? '');
     setSimRunning(true);
@@ -1127,6 +1172,7 @@ export function App() {
           triageById={triageById}
           levelsById={levelsById}
           units={units}
+          unitOrigins={unitOrigins}
           activeUnitRoutes={activeUnitRoutes}
           selectedRecRoutes={selectedRecRoutes}
           trafficCorridors={trafficCorridors}
