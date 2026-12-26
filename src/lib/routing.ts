@@ -338,7 +338,8 @@ export async function fetchRoadRoute(
   fromLng: number,
   toLat: number,
   toLng: number,
-  options: RouteOptions
+  options: RouteOptions,
+  fromQueue = false
 ): Promise<RouteEstimate> {
   if (options.routingServiceDown || options.provider === 'fallback') {
     const fb = computeRouteSync(fromLat, fromLng, toLat, toLng, options);
@@ -370,7 +371,7 @@ export async function fetchRoadRoute(
   }
 
   const now = Date.now();
-  if (now - lastExternalCallMs < 1050) {
+  if (!fromQueue && now - lastExternalCallMs < 1050) {
     return computeRouteSync(fromLat, fromLng, toLat, toLng, options);
   }
   lastExternalCallMs = now;
@@ -440,12 +441,11 @@ export async function fetchRoadRoute(
           coordinates: r.geometry.coordinates.map(([lng, lat]) => [lat, lng])
         }));
 
-        // If any candidate hits a closure or heavy traffic and we only got 1 route, synthesize perpendicular bypasses via OSRM
-        const bestInitial = candidates.length > 0 ? selectOptimalConditionRoute(candidates, { ...options, previousRoute: null }) : null;
+        // Synthesize perpendicular bypasses ONLY when an active road closure blocks all returned OSRM candidates
         const needBypassSearch =
+          options.closures.some((c) => c.active) &&
           candidates.length > 0 &&
-          (candidates.every((c) => polylineHitsClosure(c.coordinates, options.closures) !== null) ||
-            (candidates.length === 1 && (bestInitial?.etaMinutes ?? 0) > 4.0));
+          candidates.every((c) => polylineHitsClosure(c.coordinates, options.closures) !== null);
 
         if (needBypassSearch) {
           const hitClosure = polylineHitsClosure(candidates[0].coordinates, options.closures);
@@ -455,7 +455,7 @@ export async function fetchRoadRoute(
           const dLng = toLng - fromLng;
           const len = Math.max(1e-6, Math.hypot(dLat, dLng));
           const offsetDeg = hitClosure ? (hitClosure.radiusMeters + 480) / 111320 : 0.0055;
-          const sideSigns = hitClosure ? [1] : [1, -1];
+          const sideSigns = [1, -1];
 
           for (const sign of sideSigns) {
             const viaLat = pivotLat + sign * (-dLng / len) * offsetDeg;
@@ -518,7 +518,7 @@ async function drainQueue(): Promise<void> {
     while (pendingTasks.length > 0) {
       const highIdx = pendingTasks.findIndex((t) => t.priority === 'high');
       const task = pendingTasks.splice(highIdx >= 0 ? highIdx : 0, 1)[0];
-      const waitMs = Math.max(0, 1080 - (Date.now() - lastExternalCallMs));
+      const waitMs = Math.max(0, 1100 - (Date.now() - lastExternalCallMs));
       if (waitMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
@@ -569,7 +569,7 @@ export function fetchRoadRouteQueued(
       priority: options.priority ?? 'normal',
       run: async () => {
         try {
-          const result = await fetchRoadRoute(fromLat, fromLng, toLat, toLng, options);
+          const result = await fetchRoadRoute(fromLat, fromLng, toLat, toLng, options, true);
           resolve(result);
         } catch (err) {
           reject(err);

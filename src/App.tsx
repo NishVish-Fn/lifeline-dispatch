@@ -106,7 +106,7 @@ export function App() {
 
   const [trafficFactor, setTrafficFactor] = useState(1.0);
   const [weatherFactor, setWeatherFactor] = useState(1.0);
-  const [simSpeed, setSimSpeed] = useState(1);
+  const [simSpeed, setSimSpeed] = useState(2);
   const [routingServiceDown, setRoutingServiceDown] = useState(false);
   const [offlineBanner, setOfflineBanner] = useState<string | null>(null);
   const [simRunning, setSimRunning] = useState(true);
@@ -319,25 +319,29 @@ export function App() {
     });
   }, [incidents, dispatchStates, units.map((u) => `${u.unitId}:${u.status}:${u.activeIncidentId}`).join(','), hospitals, auditLog.length]);
 
-  // Load real street geometry for the 4 simulated Bengaluru traffic corridors (fetched once, cached)
+  // Load real street geometry for simulated Bengaluru corridors AFTER high-priority vehicle routes queue
   useEffect(() => {
     let mounted = true;
-    for (const def of BENGALURU_TRAFFIC_CORRIDORS) {
-      void fetchRoadRouteQueued(def.start[0], def.start[1], def.end[0], def.end[1], {
-        closures: [],
-        trafficFactor: 1,
-        weatherFactor: 1,
-        routingServiceDown
-      }).then((route) => {
-        if (!mounted) return;
-        setTrafficCorridors((prev) => {
-          const rest = prev.filter((p) => p.def.id !== def.id);
-          return [...rest, { def, coordinates: route.coordinates, source: route.source }];
+    const starter = window.setTimeout(() => {
+      for (const def of BENGALURU_TRAFFIC_CORRIDORS) {
+        void fetchRoadRouteQueued(def.start[0], def.start[1], def.end[0], def.end[1], {
+          closures: [],
+          trafficFactor: 1,
+          weatherFactor: 1,
+          routingServiceDown,
+          priority: 'normal'
+        }).then((route) => {
+          if (!mounted) return;
+          setTrafficCorridors((prev) => {
+            const rest = prev.filter((p) => p.def.id !== def.id);
+            return [...rest, { def, coordinates: route.coordinates, source: route.source }];
+          });
         });
-      });
-    }
+      }
+    }, 150);
     return () => {
       mounted = false;
+      window.clearTimeout(starter);
     };
   }, [routingServiceDown]);
 
@@ -413,12 +417,12 @@ export function App() {
     }
   }, [activeRouteSignature, closures, routingServiceDown, trafficFactor, weatherFactor]);
 
-  // Moving-unit simulation tick: real-world Bengaluru emergency kinematics (~38 km/h clear, ~12 km/h jam)
+  // Moving-unit simulation tick: smooth road kinematics (~46 km/h clear corridor, slower in traffic jams)
   const stepMovement = () => {
     const tickNow = Date.now();
     const eventsToLog: Array<{ action: string; incidentId: string | null; reason: string; unitId: string }> = [];
     const dtSec = 0.35 * simSpeed;
-    const freeEmergencySpeedKmh = 38 / (trafficFactor * weatherFactor);
+    const freeEmergencySpeedKmh = 46 / (trafficFactor * weatherFactor);
     const nextRouteUpdates: Record<string, ActiveUnitRouteState> = {};
 
     setUnits((prevUnits) =>
@@ -432,8 +436,12 @@ export function App() {
         if (u.status === 'assigned' || u.status === 'en_route') {
           if (!targetInc || targetInc.latitude === null || targetInc.longitude === null) return u;
           const active = activeUnitRoutesRef.current[u.unitId];
-          if (!active || active.route.coordinates.length < 2) {
-            return { ...u, status: 'en_route' };
+          if (
+            !active ||
+            active.route.coordinates.length < 2 ||
+            (!routingServiceDown && active.route.source === 'straight-line-fallback')
+          ) {
+            return u;
           }
           const segT = spatialTrafficAtCoord(u.latitude, u.longitude, trafficFactor, weatherFactor);
           const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
@@ -496,7 +504,13 @@ export function App() {
 
         if (u.status === 'transporting' && targetHosp) {
           const active = activeUnitRoutesRef.current[u.unitId];
-          if (!active || active.route.coordinates.length < 2) return u;
+          if (
+            !active ||
+            active.route.coordinates.length < 2 ||
+            (!routingServiceDown && active.route.source === 'straight-line-fallback')
+          ) {
+            return u;
+          }
           const segT = spatialTrafficAtCoord(u.latitude, u.longitude, trafficFactor, weatherFactor);
           const targetSpeedKmh = Math.max(5, freeEmergencySpeedKmh * segT.speedFactor);
           const moved = moveAlongPolyline(

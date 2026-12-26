@@ -654,16 +654,16 @@ textarea {
 
 .ll-veh-wrap {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
 .ll-veh-rot {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -683,7 +683,7 @@ textarea {
 
 .ll-veh-label {
   position: absolute;
-  top: 29px;
+  top: 31px;
   left: 50%;
   transform: translateX(-50%);
   font-family: var(--font-sans);

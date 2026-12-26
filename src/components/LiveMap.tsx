@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import '@maplibre/maplibre-gl-leaflet';
 import {
   resolveCorridorTraffic,
   type TrafficCorridorDef,
@@ -17,7 +19,7 @@ import type {
 } from '../types/domain';
 import type { DispatchRecommendation } from '../lib/recommend';
 import { evaluateLocationTrust, FRESH_LOCATION_MAX_SECONDS } from '../lib/geo';
-import { bearingDegrees } from '../lib/simulation';
+import { bearingDegrees, computePolylineDistancesKm } from '../lib/simulation';
 
 export interface ActiveUnitRouteState {
   targetKey: string;
@@ -66,15 +68,44 @@ interface LiveMapProps {
   nowMs: number;
 }
 
-const BENGALURU_CENTER: [number, number] = [12.954, 77.629];
+const BENGALURU_CENTER: [number, number] = [12.952, 77.624];
+const OPENFREEMAP_STYLES = {
+  positron: 'https://tiles.openfreemap.org/styles/positron',
+  liberty: 'https://tiles.openfreemap.org/styles/liberty'
+} as const;
 
 function shortestAngleDelta(fromDeg: number, toDeg: number): number {
   return ((toDeg - fromDeg + 540) % 360) - 180;
 }
 
 /**
- * Clean compact vehicle directional icon with a minimal callsign tag.
+ * Evaluates exact lat/lng/heading strictly ON a road polyline at a given cumulative km.
  */
+function sampleRouteAtDistance(
+  coords: Array<[number, number]>,
+  cumDist: number[],
+  distKm: number
+): { lat: number; lng: number; headingDeg: number } {
+  const total = cumDist[cumDist.length - 1] ?? 0;
+  const clamped = Math.max(0, Math.min(total, distKm));
+  let idx = coords.length - 2;
+  for (let i = 0; i < cumDist.length - 1; i++) {
+    if (clamped <= cumDist[i + 1]) {
+      idx = i;
+      break;
+    }
+  }
+  const segLen = Math.max(1e-9, cumDist[idx + 1] - cumDist[idx]);
+  const t = Math.max(0, Math.min(1, (clamped - cumDist[idx]) / segLen));
+  const a = coords[idx];
+  const b = coords[idx + 1];
+  return {
+    lat: a[0] + (b[0] - a[0]) * t,
+    lng: a[1] + (b[1] - a[1]) * t,
+    headingDeg: bearingDegrees(a[0], a[1], b[0], b[1])
+  };
+}
+
 function buildVehicleIconHtml(unit: DispatchUnit, headingDeg: number, stale: boolean): string {
   const isAmb = unit.type === 'AMBULANCE_ALS' || unit.type === 'AMBULANCE_BLS';
   const isPol = unit.type === 'POLICE';
@@ -115,9 +146,9 @@ function buildVehicleIconHtml(unit: DispatchUnit, headingDeg: number, stale: boo
   return `
     <div class="ll-veh-wrap">
       <div class="ll-veh-rot ${ringClass}" style="transform: rotate(${headingDeg.toFixed(1)}deg);">
-        <svg width="28" height="28" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <circle cx="14" cy="14" r="11" fill="${bodyColor}" stroke="#ffffff" stroke-width="2" />
-          <path d="M14 6.5 L19 18.5 L14 15.8 L9 18.5 Z" fill="#ffffff"/>
+        <svg width="30" height="30" viewBox="0 0 30 30" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <circle cx="15" cy="15" r="11.5" fill="${bodyColor}" stroke="#ffffff" stroke-width="2.2" />
+          <path d="M15 7 L20.2 19.5 L15 16.5 L9.8 19.5 Z" fill="#ffffff"/>
         </svg>
       </div>
       <div class="ll-veh-label">${unit.unitId}</div>
@@ -131,34 +162,48 @@ export function LiveMap({
   selectedIncidentId,
   onSelectIncident,
   units,
-  unitOrigins,
   activeUnitRoutes,
   selectedRecRoutes,
   trafficCorridors,
   showTrafficLayer,
   trafficFactor,
   weatherFactor,
+  simSpeed,
   hospitals,
   closures,
   selectedRecommendation,
   nowMs
 }: LiveMapProps) {
-  const [baseStyle, setBaseStyle] = useState<'clean' | 'osm'>('clean');
+  const [baseStyle, setBaseStyle] = useState<'positron' | 'liberty' | 'raster'>('positron');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const baseLayerRef = useRef<L.Layer | null>(null);
 
   const staticCorridorGroupRef = useRef<L.LayerGroup | null>(null);
   const routeGroupRef = useRef<L.LayerGroup | null>(null);
   const staticPinGroupRef = useRef<L.LayerGroup | null>(null);
   const unitLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const initialSelectedRef = useRef(true);
+  const simSpeedRef = useRef(simSpeed);
 
+  useEffect(() => {
+    simSpeedRef.current = simSpeed;
+  }, [simSpeed]);
+
+  // Smooth 60 FPS polyline-locked animation state for every unit
   const unitMarkersRef = useRef<
     Map<
       string,
       {
         marker: L.Marker;
+        routeKey: string;
+        routeCoords: Array<[number, number]>;
+        cumDist: number[];
+        animDistKm: number;
+        targetDistKm: number;
+        speedKmh: number;
+        isMoving: boolean;
         curLat: number;
         curLng: number;
         targetLat: number;
@@ -176,16 +221,10 @@ export function LiveMap({
 
     const map = L.map(containerRef.current, {
       center: BENGALURU_CENTER,
-      zoom: 13,
+      zoom: 13.5,
       zoomControl: true,
       preferCanvas: true
     });
-
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-    }).addTo(map);
 
     staticCorridorGroupRef.current = L.layerGroup().addTo(map);
     routeGroupRef.current = L.layerGroup().addTo(map);
@@ -202,11 +241,44 @@ export function LiveMap({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
+      baseLayerRef.current = null;
       unitMarkersRef.current.clear();
     };
   }, []);
 
-  // 2. Subtle road traffic layer (clean thin ribbons, no noisy dots)
+  // 2. Manage vector OpenFreeMap basemap layer (clean Apple/Google-Maps street aesthetic) with raster OSM fallback
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (baseLayerRef.current) {
+      map.removeLayer(baseLayerRef.current);
+      baseLayerRef.current = null;
+    }
+
+    if (baseStyle !== 'raster') {
+      try {
+        const gl = L.maplibreGL({
+          style: OPENFREEMAP_STYLES[baseStyle],
+          interactive: false
+        });
+        gl.addTo(map);
+        baseLayerRef.current = gl;
+        return;
+      } catch {
+        // Fall through cleanly if WebGL is disabled
+      }
+    }
+
+    const raster = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors'
+    });
+    raster.addTo(map);
+    baseLayerRef.current = raster;
+  }, [baseStyle]);
+
+  // 3. Crisp thin road traffic ribbons (strictly real road geometry, never straight-line diagonal slashes)
   useEffect(() => {
     const group = staticCorridorGroupRef.current;
     if (!group) return;
@@ -214,14 +286,13 @@ export function LiveMap({
     if (!showTrafficLayer) return;
 
     for (const corr of trafficCorridors) {
-      // Never draw straight-line diagonal dashes across buildings while OSRM is still queued
       if (corr.coordinates.length < 2 || corr.source === 'straight-line-fallback') continue;
       const status = resolveCorridorTraffic(corr.def.baseCongestion, trafficFactor, weatherFactor);
       const estSpeed = Math.max(6, Math.round(corr.def.freeSpeedKmh * status.speedFactor));
       L.polyline(corr.coordinates, {
         color: status.color,
-        weight: 3.5,
-        opacity: 0.62,
+        weight: 4,
+        opacity: 0.72,
         lineCap: 'round',
         lineJoin: 'round'
       })
@@ -230,33 +301,54 @@ export function LiveMap({
     }
   }, [trafficCorridors, showTrafficLayer, trafficFactor, weatherFactor]);
 
-  // 3. Smooth 60 fps interpolation loop for vehicle positions & rotation
+  // 4. True 60 FPS polyline-locked animation loop (vehicles glide smoothly along real street curves)
   useEffect(() => {
     let rafId = 0;
     let lastFrameMs = performance.now();
 
     const frame = (nowPerf: number) => {
-      const dtSec = Math.min(0.1, (nowPerf - lastFrameMs) / 1000);
+      const dtSec = Math.min(0.08, (nowPerf - lastFrameMs) / 1000);
       lastFrameMs = nowPerf;
-      const lerpAlpha = Math.min(1, dtSec * 6.5);
 
       for (const rec of unitMarkersRef.current.values()) {
-        const dLat = rec.targetLat - rec.curLat;
-        const dLng = rec.targetLng - rec.curLng;
-        if (Math.abs(dLat) > 1e-7 || Math.abs(dLng) > 1e-7) {
-          rec.curLat += dLat * lerpAlpha;
-          rec.curLng += dLng * lerpAlpha;
+        if (rec.isMoving && rec.routeCoords.length >= 2 && rec.cumDist.length >= 2) {
+          // Advance continuously at unit speed & gently phase-lock to authoritative simulation progressKm
+          const simAdvanceKm = (rec.speedKmh / 3600) * simSpeedRef.current * dtSec;
+          const projectedDist = rec.animDistKm + simAdvanceKm;
+          const totalKm = rec.cumDist[rec.cumDist.length - 1] ?? 0;
+          const drift = rec.targetDistKm - projectedDist;
+          // Soft lock within 0.08 km so vehicles stay strictly on road curves without teleporting
+          rec.animDistKm = Math.max(
+            0,
+            Math.min(totalKm, projectedDist + drift * Math.min(1, dtSec * 4.5))
+          );
+
+          const pt = sampleRouteAtDistance(rec.routeCoords, rec.cumDist, rec.animDistKm);
+          rec.curLat = pt.lat;
+          rec.curLng = pt.lng;
+          rec.targetHeading = pt.headingDeg;
           rec.marker.setLatLng([rec.curLat, rec.curLng]);
+        } else {
+          const lerpAlpha = Math.min(1, dtSec * 6.5);
+          const dLat = rec.targetLat - rec.curLat;
+          const dLng = rec.targetLng - rec.curLng;
+          if (Math.abs(dLat) > 1e-7 || Math.abs(dLng) > 1e-7) {
+            rec.curLat += dLat * lerpAlpha;
+            rec.curLng += dLng * lerpAlpha;
+            rec.marker.setLatLng([rec.curLat, rec.curLng]);
+          }
         }
+
         const dAngle = shortestAngleDelta(rec.curHeading, rec.targetHeading);
-        if (Math.abs(dAngle) > 0.4) {
-          rec.curHeading = (rec.curHeading + dAngle * lerpAlpha + 360) % 360;
+        if (Math.abs(dAngle) > 0.35) {
+          rec.curHeading = (rec.curHeading + dAngle * Math.min(1, dtSec * 8) + 360) % 360;
           const el = rec.marker.getElement()?.querySelector('.ll-veh-rot') as HTMLElement | null;
           if (el) {
             el.style.transform = `rotate(${rec.curHeading.toFixed(1)}deg)`;
           }
         }
       }
+
       rafId = window.requestAnimationFrame(frame);
     };
 
@@ -264,7 +356,7 @@ export function LiveMap({
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
-  // 4. Sync vehicle markers cleanly
+  // 5. Sync unit markers & route polylines without resetting active polyline glide
   useEffect(() => {
     const unitGroup = unitLayerGroupRef.current;
     if (!unitGroup) return;
@@ -281,10 +373,12 @@ export function LiveMap({
       const ageSec = Math.max(0, Math.round((nowMs - u.locationUpdatedAt) / 1000));
       const stale = ageSec > FRESH_LOCATION_MAX_SECONDS;
       const active = activeUnitRoutes[u.unitId];
-      const heading = active?.headingDeg ?? 0;
       const isUnitMoving =
-        u.status === 'assigned' || u.status === 'en_route' || u.status === 'on_scene' || u.status === 'transporting';
-      const size = isUnitMoving ? 28 : 20;
+        (u.status === 'en_route' || u.status === 'transporting') &&
+        Boolean(active && active.route.coordinates.length >= 2);
+      const isDispatched =
+        isUnitMoving || u.status === 'assigned' || u.status === 'on_scene';
+      const size = isDispatched ? 30 : 20;
       const iconKey = `${u.type}|${u.status}|${stale}`;
       const existing = unitMarkersRef.current.get(u.unitId);
 
@@ -293,6 +387,9 @@ export function LiveMap({
       }`;
 
       if (!existing) {
+        const coords = active?.route.coordinates ?? [];
+        const cum = coords.length >= 2 ? computePolylineDistancesKm(coords) : [];
+        const heading = active?.headingDeg ?? 0;
         const marker = L.marker([u.latitude, u.longitude], {
           icon: L.divIcon({
             className: '',
@@ -300,11 +397,18 @@ export function LiveMap({
             iconSize: [size, size],
             iconAnchor: [size / 2, size / 2]
           }),
-          zIndexOffset: isUnitMoving ? 1200 : 350
+          zIndexOffset: isDispatched ? 1200 : 350
         }).addTo(unitGroup);
         marker.bindTooltip(tooltipText);
         unitMarkersRef.current.set(u.unitId, {
           marker,
+          routeKey: active?.targetKey ?? '',
+          routeCoords: coords,
+          cumDist: cum,
+          animDistKm: active?.progressKm ?? 0,
+          targetDistKm: active?.progressKm ?? 0,
+          speedKmh: active?.speedKmh ?? 0,
+          isMoving: isUnitMoving,
           curLat: u.latitude,
           curLng: u.longitude,
           targetLat: u.latitude,
@@ -314,13 +418,23 @@ export function LiveMap({
           lastIconKey: iconKey
         });
       } else {
+        existing.isMoving = isUnitMoving;
+        existing.speedKmh = active?.speedKmh ?? 0;
         existing.targetLat = u.latitude;
         existing.targetLng = u.longitude;
-        if (active && active.route.coordinates.length >= 2) {
-          existing.targetHeading = heading;
-        } else if (u.activeIncidentId) {
-          existing.targetHeading = bearingDegrees(existing.curLat, existing.curLng, u.latitude, u.longitude);
+
+        if (active && active.targetKey !== existing.routeKey && active.route.coordinates.length >= 2) {
+          existing.routeKey = active.targetKey;
+          existing.routeCoords = active.route.coordinates;
+          existing.cumDist = computePolylineDistancesKm(active.route.coordinates);
+          existing.animDistKm = active.progressKm;
         }
+        existing.targetDistKm = active?.progressKm ?? existing.targetDistKm;
+
+        if (!isUnitMoving && active && active.route.coordinates.length >= 2) {
+          existing.targetHeading = active.headingDeg;
+        }
+
         if (existing.lastIconKey !== iconKey) {
           existing.marker.setIcon(
             L.divIcon({
@@ -330,7 +444,7 @@ export function LiveMap({
               iconAnchor: [size / 2, size / 2]
             })
           );
-          existing.marker.setZIndexOffset(isUnitMoving ? 1200 : 350);
+          existing.marker.setZIndexOffset(isDispatched ? 1200 : 350);
           existing.lastIconKey = iconKey;
         }
         existing.marker.setTooltipContent(tooltipText);
@@ -338,50 +452,50 @@ export function LiveMap({
     }
   }, [units, activeUnitRoutes, nowMs]);
 
-  // 5. Crisp navigation route polylines (active & selected recommendation only — zero visual noise)
+  // 6. Active & Preview Navigation Routes — keyed ONLY on route topology so polylines NEVER flicker on motion ticks!
+  const routeTopologySig = Object.entries(activeUnitRoutes)
+    .map(([uid, st]) => `${uid}:${st.targetKey}:${st.route.source}`)
+    .sort()
+    .join('|');
+
   useEffect(() => {
     const group = routeGroupRef.current;
     if (!group) return;
     group.clearLayers();
 
-    for (const u of units) {
-      if ((u.status !== 'en_route' && u.status !== 'assigned' && u.status !== 'transporting') || !u.activeIncidentId) {
+    for (const [uid, active] of Object.entries(activeUnitRoutes)) {
+      const u = units.find((unit) => unit.unitId === uid);
+      if (!u || (u.status !== 'en_route' && u.status !== 'assigned' && u.status !== 'transporting')) {
         continue;
       }
-      const active = activeUnitRoutes[u.unitId];
-      if (!active || active.route.coordinates.length < 2) continue;
+      if (active.route.coordinates.length < 2) continue;
 
       const isForSelected = u.activeIncidentId === selectedIncidentId;
-      const remaining: Array<[number, number]> = [
-        [u.latitude, u.longitude],
-        ...active.route.coordinates.slice(active.segmentIndex + 1)
-      ];
       const isFallback = active.route.source === 'straight-line-fallback';
       const routeColor = u.status === 'transporting' ? '#188038' : '#1a73e8';
 
-      L.polyline(remaining, {
+      L.polyline(active.route.coordinates, {
         color: '#ffffff',
-        weight: isForSelected ? 7.5 : 5,
-        opacity: isForSelected ? 0.9 : 0.65,
+        weight: isForSelected ? 8 : 5.5,
+        opacity: isForSelected ? 0.92 : 0.7,
         lineCap: 'round',
         lineJoin: 'round'
       }).addTo(group);
 
-      L.polyline(remaining, {
+      L.polyline(active.route.coordinates, {
         color: routeColor,
-        weight: isForSelected ? 4.5 : 2.8,
-        opacity: isForSelected ? 0.95 : 0.55,
+        weight: isForSelected ? 4.5 : 3,
+        opacity: isForSelected ? 0.96 : 0.65,
         dashArray: isFallback ? '6, 6' : undefined,
         lineCap: 'round',
         lineJoin: 'round'
       })
         .bindTooltip(
-          `${u.callSign} → ${u.status === 'transporting' ? 'Hospital' : u.activeIncidentId} (${active.route.etaMinutes.toFixed(1)}m)`
+          `${u.callSign} → ${u.status === 'transporting' ? 'Hospital' : u.activeIncidentId} (${active.route.etaMinutes.toFixed(1)} min)`
         )
         .addTo(group);
     }
 
-    // Selected un-dispatched recommended path preview
     const selectedInc = incidents.find((i) => i.incidentId === selectedIncidentId);
     if (selectedInc && selectedInc.latitude !== null && selectedInc.longitude !== null && selectedRecommendation) {
       for (const uRec of selectedRecommendation.units) {
@@ -391,7 +505,7 @@ export function LiveMap({
         L.polyline(route.coordinates, {
           color: '#1a73e8',
           weight: 3.5,
-          opacity: 0.75,
+          opacity: 0.78,
           dashArray: '6, 5',
           lineCap: 'round'
         })
@@ -404,7 +518,7 @@ export function LiveMap({
           L.polyline(route.coordinates, {
             color: '#188038',
             weight: 3.5,
-            opacity: 0.75,
+            opacity: 0.78,
             dashArray: '6, 5',
             lineCap: 'round'
           })
@@ -413,9 +527,10 @@ export function LiveMap({
         }
       }
     }
-  }, [units, unitOrigins, activeUnitRoutes, selectedIncidentId, incidents, selectedRecommendation, selectedRecRoutes]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeTopologySig, selectedIncidentId, selectedRecommendation, selectedRecRoutes]);
 
-  // 6. Closures, compact Hospital pins, and Incident pins (throttled to 1-min readiness bucket)
+  // 7. Static Hospital, Closure, and Incident pins
   const readinessBucketMin = Math.floor(nowMs / 60000);
   useEffect(() => {
     const group = staticPinGroupRef.current;
@@ -497,7 +612,7 @@ export function LiveMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incidents, levelsById, selectedIncidentId, onSelectIncident, hospitals, closures, readinessBucketMin]);
 
-  // 7. Pan smoothly when selecting an incident
+  // 8. Smooth pan when selecting another incident
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !selectedIncidentId) return;
@@ -516,23 +631,30 @@ export function LiveMap({
     <div style={{ position: 'relative', flex: 1, display: 'flex', minHeight: 0 }}>
       <div
         ref={containerRef}
-        className={`map-canvas ${baseStyle === 'clean' ? 'map-clean-tiles' : ''}`}
+        className="map-canvas"
         aria-label="Bengaluru live dispatch and traffic simulation map"
       />
       <div className="map-style-switch">
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'clean' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('clean')}
+          className={`btn btn-sm ${baseStyle === 'positron' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('positron')}
         >
-          Clean Map
+          Vector Clean
         </button>
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'osm' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('osm')}
+          className={`btn btn-sm ${baseStyle === 'liberty' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('liberty')}
         >
-          Standard
+          Streets
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${baseStyle === 'raster' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('raster')}
+        >
+          OSM Classic
         </button>
       </div>
     </div>
