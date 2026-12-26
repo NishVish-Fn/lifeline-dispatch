@@ -79,6 +79,12 @@ function buildVehicleIconHtml(unit: DispatchUnit, headingDeg: number, stale: boo
   const isAmb = unit.type === 'AMBULANCE_ALS' || unit.type === 'AMBULANCE_BLS';
   const isPol = unit.type === 'POLICE';
   const isFire = unit.type === 'FIRE_RESCUE';
+  const isActive =
+    unit.status === 'assigned' ||
+    unit.status === 'en_route' ||
+    unit.status === 'on_scene' ||
+    unit.status === 'transporting';
+
   const bodyColor = stale
     ? '#a37800'
     : isAmb
@@ -90,6 +96,14 @@ function buildVehicleIconHtml(unit: DispatchUnit, headingDeg: number, stale: boo
         : isFire
           ? '#b50909'
           : '#00796b';
+
+  if (!isActive) {
+    return `
+      <div class="ll-veh-idle" style="background:${bodyColor}" title="${unit.callSign}">
+        <span>${unit.type.startsWith('AMB') ? 'A' : isPol ? 'P' : isFire ? 'F' : 'V'}</span>
+      </div>
+    `;
+  }
 
   const ringClass =
     unit.status === 'en_route'
@@ -129,7 +143,7 @@ export function LiveMap({
   selectedRecommendation,
   nowMs
 }: LiveMapProps) {
-  const [baseStyle, setBaseStyle] = useState<'osm' | 'muted'>('osm');
+  const [baseStyle, setBaseStyle] = useState<'clean' | 'osm'>('clean');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -179,7 +193,13 @@ export function LiveMap({
     unitLayerGroupRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(containerRef.current);
+
     return () => {
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
       unitMarkersRef.current.clear();
@@ -194,16 +214,16 @@ export function LiveMap({
     if (!showTrafficLayer) return;
 
     for (const corr of trafficCorridors) {
-      if (corr.coordinates.length < 2) continue;
+      // Never draw straight-line diagonal dashes across buildings while OSRM is still queued
+      if (corr.coordinates.length < 2 || corr.source === 'straight-line-fallback') continue;
       const status = resolveCorridorTraffic(corr.def.baseCongestion, trafficFactor, weatherFactor);
       const estSpeed = Math.max(6, Math.round(corr.def.freeSpeedKmh * status.speedFactor));
       L.polyline(corr.coordinates, {
         color: status.color,
         weight: 3.5,
-        opacity: 0.6,
+        opacity: 0.62,
         lineCap: 'round',
-        lineJoin: 'round',
-        dashArray: corr.source === 'straight-line-fallback' ? '5, 6' : undefined
+        lineJoin: 'round'
       })
         .bindTooltip(`${corr.def.name} · ${status.label} (~${estSpeed} km/h sim)`)
         .addTo(group);
@@ -262,6 +282,9 @@ export function LiveMap({
       const stale = ageSec > FRESH_LOCATION_MAX_SECONDS;
       const active = activeUnitRoutes[u.unitId];
       const heading = active?.headingDeg ?? 0;
+      const isUnitMoving =
+        u.status === 'assigned' || u.status === 'en_route' || u.status === 'on_scene' || u.status === 'transporting';
+      const size = isUnitMoving ? 28 : 20;
       const iconKey = `${u.type}|${u.status}|${stale}`;
       const existing = unitMarkersRef.current.get(u.unitId);
 
@@ -274,10 +297,10 @@ export function LiveMap({
           icon: L.divIcon({
             className: '',
             html: buildVehicleIconHtml(u, heading, stale),
-            iconSize: [28, 28],
-            iconAnchor: [14, 14]
+            iconSize: [size, size],
+            iconAnchor: [size / 2, size / 2]
           }),
-          zIndexOffset: u.status === 'available' ? 500 : 1200
+          zIndexOffset: isUnitMoving ? 1200 : 350
         }).addTo(unitGroup);
         marker.bindTooltip(tooltipText);
         unitMarkersRef.current.set(u.unitId, {
@@ -303,10 +326,11 @@ export function LiveMap({
             L.divIcon({
               className: '',
               html: buildVehicleIconHtml(u, existing.curHeading, stale),
-              iconSize: [28, 28],
-              iconAnchor: [14, 14]
+              iconSize: [size, size],
+              iconAnchor: [size / 2, size / 2]
             })
           );
+          existing.marker.setZIndexOffset(isUnitMoving ? 1200 : 350);
           existing.lastIconKey = iconKey;
         }
         existing.marker.setTooltipContent(tooltipText);
@@ -492,23 +516,23 @@ export function LiveMap({
     <div style={{ position: 'relative', flex: 1, display: 'flex', minHeight: 0 }}>
       <div
         ref={containerRef}
-        className={`map-canvas ${baseStyle === 'muted' ? 'map-clean-tiles' : ''}`}
+        className={`map-canvas ${baseStyle === 'clean' ? 'map-clean-tiles' : ''}`}
         aria-label="Bengaluru live dispatch and traffic simulation map"
       />
       <div className="map-style-switch">
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'osm' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('osm')}
+          className={`btn btn-sm ${baseStyle === 'clean' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('clean')}
         >
-          Standard Map
+          Clean Map
         </button>
         <button
           type="button"
-          className={`btn btn-sm ${baseStyle === 'muted' ? 'btn-primary' : 'btn-outline'}`}
-          onClick={() => setBaseStyle('muted')}
+          className={`btn btn-sm ${baseStyle === 'osm' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setBaseStyle('osm')}
         >
-          Muted
+          Standard
         </button>
       </div>
     </div>
