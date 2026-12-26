@@ -775,12 +775,6 @@ export function LiveMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedIncidentId]);
 
-  const activeTrips = units.filter(
-    (u) =>
-      u.activeIncidentId &&
-      (u.status === 'assigned' || u.status === 'en_route' || u.status === 'on_scene' || u.status === 'transporting')
-  );
-
   return (
     <div style={{ position: 'relative', flex: 1, display: 'flex', minHeight: 0 }}>
       <div
@@ -804,30 +798,6 @@ export function LiveMap({
           OSM raw
         </button>
       </div>
-
-      {activeTrips.length > 0 && (
-        <div className="map-trips-overlay" aria-label="Active vehicle origin and hospital destinations">
-          <div className="map-trips-overlay-title">Active routes (From → Scene → Hospital)</div>
-          {activeTrips.map((u) => {
-            const origin = unitOrigins[u.unitId];
-            const ds = dispatchStates[u.activeIncidentId!];
-            const destHosp = hospitals.find((h) => h.hospitalId === ds?.recommendedHospitalId);
-            const activeR = activeUnitRoutes[u.unitId];
-            return (
-              <div key={u.unitId} className="map-trip-row">
-                <div>
-                  <strong>{u.callSign}</strong> ({u.status.replace('_', ' ')})
-                  {activeR ? ` · ${activeR.speedKmh.toFixed(0)} km/h · ${activeR.route.etaMinutes} min` : ''}
-                </div>
-                <div style={{ color: '#4a535e' }}>
-                  <strong>From:</strong> {origin?.label ?? u.label} → <strong>{u.activeIncidentId}</strong> →{' '}
-                  <strong>To:</strong> {destHosp?.shortName ?? 'TBD'}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }

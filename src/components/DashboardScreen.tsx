@@ -101,6 +101,7 @@ export function DashboardScreen({
   nowMs
 }: DashboardScreenProps) {
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('ALL');
+  const [showRoutesDrawer, setShowRoutesDrawer] = useState(false);
   const [showOverrideForm, setShowOverrideForm] = useState(false);
   const [overrideReasonCode, setOverrideReasonCode] = useState('Local road knowledge');
   const [overrideNote, setOverrideNote] = useState('');
@@ -168,6 +169,11 @@ export function DashboardScreen({
     !isWithinServiceArea(selectedIncident.latitude, selectedIncident.longitude);
 
   const waitSecondsSelected = Math.max(0, Math.round((nowMs - selectedIncident.eventTimestamp) / 1000));
+  const activeTrips = units.filter(
+    (u) =>
+      u.activeIncidentId &&
+      (u.status === 'assigned' || u.status === 'en_route' || u.status === 'on_scene' || u.status === 'transporting')
+  );
   const mlPredSelected = predictIncidentWithML(
     mlModel,
     selectedIncident,
@@ -335,41 +341,40 @@ export function DashboardScreen({
       <section className="map-pane" aria-label="Operational map">
         <div className="map-toolbar">
           <div className="map-toolbar-group">
-            <strong>Map controls (simulated):</strong>
-            <label>
-              Traffic:{' '}
+            <label className="toolbar-field">
+              <span>Traffic</span>
               <select
                 className="select-inline"
                 value={trafficFactor}
                 onChange={(e) => onChangeTraffic(Number(e.target.value))}
               >
-                <option value={1.0}>Normal (1.0x)</option>
-                <option value={1.35}>Heavy (1.35x)</option>
-                <option value={1.7}>Severe (1.7x)</option>
+                <option value={1.0}>Normal</option>
+                <option value={1.35}>Heavy</option>
+                <option value={1.7}>Severe</option>
               </select>
             </label>
-            <label>
-              Weather:{' '}
+            <label className="toolbar-field">
+              <span>Weather</span>
               <select
                 className="select-inline"
                 value={weatherFactor}
                 onChange={(e) => onChangeWeather(Number(e.target.value))}
               >
-                <option value={1.0}>Clear (1.0x)</option>
-                <option value={1.25}>Heavy rain (1.25x)</option>
+                <option value={1.0}>Clear</option>
+                <option value={1.25}>Rain</option>
               </select>
             </label>
-            <label>
-              Pace:{' '}
+            <label className="toolbar-field">
+              <span>Pace</span>
               <select
                 className="select-inline"
                 value={simSpeed}
                 onChange={(e) => onChangeSimSpeed(Number(e.target.value))}
                 aria-label="Simulation time speed"
               >
-                <option value={1}>1x Real-time</option>
-                <option value={2}>2x Fast</option>
-                <option value={5}>5x Demo</option>
+                <option value={1}>1x Live</option>
+                <option value={2}>2x</option>
+                <option value={5}>5x</option>
               </select>
             </label>
           </div>
@@ -379,13 +384,9 @@ export function DashboardScreen({
               className={`btn btn-sm ${simRunning ? 'btn-primary' : 'btn-outline'}`}
               onClick={onToggleSim}
             >
-              {simRunning ? 'Pause movement' : 'Start movement'}
+              {simRunning ? 'Pause' : 'Play'}
             </button>
-            <button
-              type="button"
-              className="btn btn-outline btn-sm"
-              onClick={onStepSim}
-            >
+            <button type="button" className="btn btn-outline btn-sm" onClick={onStepSim}>
               Step
             </button>
             <button
@@ -393,7 +394,7 @@ export function DashboardScreen({
               className={`btn btn-sm ${showTrafficLayer ? 'btn-primary' : 'btn-outline'}`}
               onClick={onToggleTrafficLayer}
             >
-              Traffic layer: {showTrafficLayer ? 'ON' : 'OFF'}
+              Traffic: {showTrafficLayer ? 'ON' : 'OFF'}
             </button>
             <button
               type="button"
@@ -401,16 +402,16 @@ export function DashboardScreen({
               onClick={onTriggerApkCrashDemo}
               title="Runs crash_like.csv (50 Hz) from app-standard-debug.apk through detector into live queue"
             >
-              Simulate APK crash
+              + APK Crash
             </button>
             {closures.map((c) => (
               <button
                 key={c.id}
                 type="button"
-                className="btn btn-outline btn-sm"
+                className={`btn btn-sm ${c.active ? 'btn-danger-outline' : 'btn-outline'}`}
                 onClick={() => onToggleClosure(c.id)}
               >
-                {c.active ? `Clear ${c.id}` : `Activate ${c.id}`}
+                {c.active ? `Clear ${c.id}` : c.id}
               </button>
             ))}
           </div>
@@ -440,7 +441,7 @@ export function DashboardScreen({
         <div className="map-footer-bar">
           <div className="legend-row" aria-label="Map legend">
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#188038' }} /> Free flow
+              <span className="legend-swatch" style={{ background: '#188038' }} /> Free
             </span>
             <span className="legend-item">
               <span className="legend-swatch" style={{ background: '#f29900' }} /> Slow
@@ -449,16 +450,50 @@ export function DashboardScreen({
               <span className="legend-swatch" style={{ background: '#d93025' }} /> Heavy
             </span>
             <span className="legend-item">
-              <span className="legend-swatch" style={{ background: '#8c1d18' }} /> Severe jam
+              <span className="legend-swatch" style={{ background: '#8c1d18' }} /> Jam
             </span>
             <span className="legend-item">
               <span className="legend-swatch" style={{ background: '#f7dfd7', borderColor: '#b50909', borderStyle: 'dashed' }} /> Closure
             </span>
           </div>
-          <span className="tabular" style={{ color: '#4a535e' }}>
-            Traffic &amp; ambient flow = simulated · Real OSRM roads
-          </span>
+          <div className="action-row" style={{ gap: 8, alignItems: 'center' }}>
+            {activeTrips.length > 0 && (
+              <button
+                type="button"
+                className={`btn btn-sm ${showRoutesDrawer ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() => setShowRoutesDrawer((v) => !v)}
+              >
+                {showRoutesDrawer ? `Hide active routes (${activeTrips.length})` : `Active routes (${activeTrips.length})`}
+              </button>
+            )}
+            <span className="tabular" style={{ color: '#4a535e', fontSize: 11.5 }}>
+              OSRM road telemetry (simulated)
+            </span>
+          </div>
         </div>
+
+        {showRoutesDrawer && activeTrips.length > 0 && (
+          <div className="routes-drawer" aria-label="Active vehicle origin and hospital destinations">
+            {activeTrips.map((u) => {
+              const origin = unitOrigins[u.unitId];
+              const ds = dispatchStates[u.activeIncidentId!];
+              const destHosp = hospitals.find((h) => h.hospitalId === ds?.recommendedHospitalId);
+              const activeR = activeUnitRoutes[u.unitId];
+              return (
+                <div key={u.unitId} className="routes-drawer-row">
+                  <strong>{u.callSign}</strong>
+                  <span className="badge badge-navy">{u.status.replace('_', ' ')}</span>
+                  <span className="tabular" style={{ color: '#4a535e' }}>
+                    {activeR ? `${activeR.speedKmh.toFixed(0)} km/h · ${activeR.route.etaMinutes.toFixed(1)}m` : 'Routing'}
+                  </span>
+                  <span>
+                    {origin?.label ?? u.label} → <strong>{u.activeIncidentId}</strong> → {destHosp?.shortName ?? 'TBD'}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* RIGHT PANE: Incident Detail & Recommendation */}
@@ -718,121 +753,115 @@ export function DashboardScreen({
             )}
           </div>
 
-          <div className="detail-section">
-            <h3 className="detail-section-title">Dispatcher actions</h3>
-            <div className="action-stack">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => onConfirmDispatch(selectedIncident.incidentId)}
-                disabled={
-                  selectedRecommendation.units.length === 0 ||
-                  selectedState.status === 'DISPATCHED' ||
-                  selectedState.status === 'EN_ROUTE' ||
-                  selectedState.status === 'CANCELLED'
+        {showOverrideForm && (
+          <div className="detail-section" style={{ background: '#e8edf3' }}>
+            {overrideError && <div className="alert-box alert-box-red">{overrideError}</div>}
+            <label className="field-label" htmlFor="override-unit">Assign alternative unit</label>
+            <select
+              id="override-unit"
+              className="select-input"
+              value={overrideUnitId}
+              onChange={(e) => setOverrideUnitId(e.target.value)}
+              style={{ marginBottom: 8 }}
+            >
+              <option value="">Select available unit…</option>
+              {units
+                .filter((u) => u.status === 'available')
+                .map((u) => (
+                  <option key={u.unitId} value={u.unitId}>{u.callSign} — {u.label}</option>
+                ))}
+            </select>
+            <label className="field-label" htmlFor="override-reason">Reason category</label>
+            <select
+              id="override-reason"
+              className="select-input"
+              value={overrideReasonCode}
+              onChange={(e) => setOverrideReasonCode(e.target.value)}
+              style={{ marginBottom: 8 }}
+            >
+              <option>Local road knowledge</option>
+              <option>Caller requested specific unit/facility</option>
+              <option>Verified phone triage change</option>
+              <option>Coverage balancing</option>
+            </select>
+            <label className="field-label" htmlFor="override-note">Written justification</label>
+            <textarea
+              id="override-note"
+              className="text-input"
+              rows={2}
+              value={overrideNote}
+              onChange={(e) => setOverrideNote(e.target.value)}
+              placeholder="State why the recommended option was overridden"
+              style={{ marginBottom: 8 }}
+            />
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                if (!overrideUnitId || !overrideNote.trim()) {
+                  setOverrideError('Select a unit and enter a written reason.');
+                  return;
                 }
-              >
-                Confirm and dispatch recommended
-              </button>
+                setOverrideError(null);
+                onOverrideDispatch(selectedIncident.incidentId, overrideUnitId, overrideReasonCode, overrideNote.trim());
+                setShowOverrideForm(false);
+                setOverrideNote('');
+              }}
+            >
+              Log override and assign
+            </button>
+          </div>
+        )}
+        </div>
 
-              <div className="action-row">
-                <button
-                  type="button"
-                  className={`btn btn-sm ${autoDispatchDemo ? 'btn-primary' : 'btn-outline'}`}
-                  style={{ flex: 1 }}
-                  onClick={() => onToggleAutoDispatch(!autoDispatchDemo)}
-                >
-                  {autoDispatchDemo ? 'ML Auto-dispatch: ON (pause)' : 'Enable ML Auto-dispatch (Demo)'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-outline btn-sm"
-                  onClick={onRunMlAutoDispatchNow}
-                >
-                  Run ML pass once
-                </button>
-              </div>
+        {/* Sticky Dispatcher Action Dock */}
+        <div className="pane-action-dock">
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ width: '100%' }}
+            onClick={() => onConfirmDispatch(selectedIncident.incidentId)}
+            disabled={
+              selectedRecommendation.units.length === 0 ||
+              selectedState.status === 'DISPATCHED' ||
+              selectedState.status === 'EN_ROUTE' ||
+              selectedState.status === 'CANCELLED'
+            }
+          >
+            Confirm &amp; dispatch recommended
+          </button>
 
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="btn btn-outline"
-                  style={{ flex: 1 }}
-                  onClick={() => setShowOverrideForm((prev) => !prev)}
-                >
-                  Override with reason
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger-outline"
-                  style={{ flex: 1 }}
-                  onClick={() => onConfirmSafe(selectedIncident.incidentId)}
-                  disabled={selectedState.status === 'CANCELLED'}
-                >
-                  Confirm safe / stand down
-                </button>
-              </div>
-
-              {showOverrideForm && (
-                <div className="rec-item" style={{ background: '#e8edf3' }}>
-                  {overrideError && <div className="alert-box alert-box-red">{overrideError}</div>}
-                  <label className="field-label" htmlFor="override-unit">Assign alternative unit</label>
-                  <select
-                    id="override-unit"
-                    className="select-input"
-                    value={overrideUnitId}
-                    onChange={(e) => setOverrideUnitId(e.target.value)}
-                    style={{ marginBottom: 8 }}
-                  >
-                    <option value="">Select available unit…</option>
-                    {units
-                      .filter((u) => u.status === 'available')
-                      .map((u) => (
-                        <option key={u.unitId} value={u.unitId}>{u.callSign} — {u.label}</option>
-                      ))}
-                  </select>
-                  <label className="field-label" htmlFor="override-reason">Reason category</label>
-                  <select
-                    id="override-reason"
-                    className="select-input"
-                    value={overrideReasonCode}
-                    onChange={(e) => setOverrideReasonCode(e.target.value)}
-                    style={{ marginBottom: 8 }}
-                  >
-                    <option>Local road knowledge</option>
-                    <option>Caller requested specific unit/facility</option>
-                    <option>Verified phone triage change</option>
-                    <option>Coverage balancing</option>
-                  </select>
-                  <label className="field-label" htmlFor="override-note">Written justification</label>
-                  <textarea
-                    id="override-note"
-                    className="text-input"
-                    rows={2}
-                    value={overrideNote}
-                    onChange={(e) => setOverrideNote(e.target.value)}
-                    placeholder="State why the recommended option was overridden"
-                    style={{ marginBottom: 8 }}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      if (!overrideUnitId || !overrideNote.trim()) {
-                        setOverrideError('Select a unit and enter a written reason.');
-                        return;
-                      }
-                      setOverrideError(null);
-                      onOverrideDispatch(selectedIncident.incidentId, overrideUnitId, overrideReasonCode, overrideNote.trim());
-                      setShowOverrideForm(false);
-                      setOverrideNote('');
-                    }}
-                  >
-                    Log override and assign
-                  </button>
-                </div>
-              )}
-            </div>
+          <div className="action-row" style={{ marginTop: 6 }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${autoDispatchDemo ? 'btn-primary' : 'btn-outline'}`}
+              style={{ flex: 1 }}
+              onClick={() => onToggleAutoDispatch(!autoDispatchDemo)}
+            >
+              {autoDispatchDemo ? 'Auto ML: ON' : 'Auto ML'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={onRunMlAutoDispatchNow}
+            >
+              Run ML once
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={() => setShowOverrideForm((prev) => !prev)}
+            >
+              Override
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger-outline btn-sm"
+              onClick={() => onConfirmSafe(selectedIncident.incidentId)}
+              disabled={selectedState.status === 'CANCELLED'}
+            >
+              Mark Safe
+            </button>
           </div>
         </div>
       </section>
