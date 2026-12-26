@@ -78,6 +78,25 @@ export function SimulatorScreen({
       {/* APK Sensor Telemetry Crash Replay */}
       <ApkSensorPanel onEmitApkIncident={onEmitApkIncident} />
 
+      {/* Zero-Account Direct Phone/Emulator Connection */}
+      <section className="panel-card">
+        <div className="panel-card-head">
+          <h2>Connect Android APK without any Firebase or Cloudflare account</h2>
+          <span className="badge badge-green">Zero accounts required</span>
+        </div>
+        <div className="panel-card-body">
+          <p style={{ marginTop: 0, fontSize: 12.5, color: '#1b1b1b' }}>
+            This dev server already exposes <code>POST /notify</code> and <code>GET /api/incidents</code> locally, and syncs Dispatcher / Responder / Hospital browser tabs in real time via <code>BroadcastChannel</code>.
+          </p>
+          <ol style={{ margin: '6px 0 0 18px', fontSize: 12.5, color: '#4a535e' }}>
+            <li>Plug in Android phone via USB (or start emulator) and run: <code>adb reverse tcp:5173 tcp:5173</code></li>
+            <li>In <strong>LIFELINE Android App → Settings → Cloudflare Worker base URL</strong>, enter: <code>http://127.0.0.1:5173</code></li>
+            <li>Trigger SOS or a crash in the app — it posts to <code>/notify</code> and appears live on this dashboard within 2 seconds (no Firebase/Cloudflare login needed).</li>
+            <li>Want HTTPS over the internet with zero accounts? Run <code>cloudflared tunnel --url http://127.0.0.1:5173</code> and paste that temporary URL into the app.</li>
+          </ol>
+        </div>
+      </section>
+
       {/* Scenario Presets */}
       <section className="panel-card">
         <div className="panel-card-head">

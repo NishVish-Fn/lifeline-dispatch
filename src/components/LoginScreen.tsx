@@ -82,10 +82,10 @@ export function LoginScreen({ onSignIn }: LoginScreenProps) {
         </p>
 
         <div className="alert-box alert-box-amber">
-          <strong>{fb.configured ? 'Live Firebase Spark Auth Ready' : 'Simulation authentication'}:</strong>{' '}
+          <strong>{fb.configured ? 'Live Firebase Spark Auth Ready' : 'Zero-Account Local Mode Active'}:</strong>{' '}
           {fb.configured
             ? `Connected to Firebase project "${fb.projectId}". Sign in with Firebase Auth credentials or enter a POC demo role below.`
-            : 'No VITE_FIREBASE_* environment variables configured. Running in local simulation mode — not connected to live Firebase Auth/Firestore.'}
+            : 'No Firebase or Cloudflare accounts required. Local /notify relay, multi-tab BroadcastChannel sync, OSRM road routing, and OSM tiles all run with zero sign-ups.'}
         </div>
 
         {fb.configured && (

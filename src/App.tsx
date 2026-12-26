@@ -152,42 +152,143 @@ export function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Live Firestore `incidents` subscription when VITE_FIREBASE_* env vars are configured
+  // Live Firestore `incidents` subscription OR zero-account local relay `/api/incidents` polling
   useEffect(() => {
     const clients = getLiveFirebaseClients();
-    if (!clients) return;
-    setLiveFirebaseProject(clients.app.options.projectId ?? 'firebase-live');
-    return subscribeLiveIncidents(
-      (liveList) => {
-        if (liveList.length === 0) return;
-        setIncidents((prev) => {
-          const map = new Map(prev.map((i) => [i.incidentId, i]));
-          for (const item of liveList) map.set(item.incidentId, item);
-          return Array.from(map.values());
-        });
-        setDispatchStates((prev) => {
-          const next = { ...prev };
-          for (const item of liveList) {
-            if (!next[item.incidentId]) {
-              next[item.incidentId] = {
-                incidentId: item.incidentId,
-                status: item.latitude === null ? 'NO_LOCATION' : item.state === 'PENDING' ? 'PENDING_APP' : 'AWAITING_CONFIRMATION',
-                triageAnswers: { ...EMPTY_TRIAGE_ANSWERS },
-                hazards: { fire: false, entrapment: false, hazard: false },
-                assignedUnitIds: [],
-                recommendedHospitalId: null,
-                notes: ['Synced live from Firestore incidents collection.'],
-                flags: [],
-                version: 1
-              };
+    if (clients) {
+      setLiveFirebaseProject(clients.app.options.projectId ?? 'firebase-live');
+      return subscribeLiveIncidents(
+        (liveList) => {
+          if (liveList.length === 0) return;
+          setIncidents((prev) => {
+            const map = new Map(prev.map((i) => [i.incidentId, i]));
+            for (const item of liveList) map.set(item.incidentId, item);
+            return Array.from(map.values());
+          });
+          setDispatchStates((prev) => {
+            const next = { ...prev };
+            for (const item of liveList) {
+              if (!next[item.incidentId]) {
+                next[item.incidentId] = {
+                  incidentId: item.incidentId,
+                  status:
+                    item.latitude === null
+                      ? 'NO_LOCATION'
+                      : item.state === 'PENDING'
+                        ? 'PENDING_APP'
+                        : 'AWAITING_CONFIRMATION',
+                  triageAnswers: { ...EMPTY_TRIAGE_ANSWERS },
+                  hazards: { fire: false, entrapment: false, hazard: false },
+                  assignedUnitIds: [],
+                  recommendedHospitalId: null,
+                  notes: ['Synced live from Firestore incidents collection.'],
+                  flags: [],
+                  version: 1
+                };
+              }
             }
-          }
-          return next;
+            return next;
+          });
+        },
+        (errMsg) => setOfflineBanner(errMsg)
+      );
+    }
+
+    // Zero-account local relay polling (/api/incidents or optional VITE_WORKER_URL)
+    const workerBase = (import.meta.env.VITE_WORKER_URL as string | undefined)?.replace(/\/$/, '') ?? '';
+    const pollUrl = `${workerBase}/api/incidents`;
+    const pollTimer = window.setInterval(() => {
+      void fetch(pollUrl)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { incidents?: RawApkIncidentPayload[] } | null) => {
+          if (!data?.incidents?.length) return;
+          const normalized = data.incidents.map((raw) => normalizeAppIncident(raw));
+          setIncidents((prev) => {
+            const map = new Map(prev.map((i) => [i.incidentId, i]));
+            let changed = false;
+            for (const item of normalized) {
+              if (!map.has(item.incidentId)) changed = true;
+              map.set(item.incidentId, item);
+            }
+            return changed ? Array.from(map.values()) : prev;
+          });
+          setDispatchStates((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const item of normalized) {
+              if (!next[item.incidentId]) {
+                changed = true;
+                next[item.incidentId] = {
+                  incidentId: item.incidentId,
+                  status:
+                    item.latitude === null
+                      ? 'NO_LOCATION'
+                      : item.state === 'PENDING'
+                        ? 'PENDING_APP'
+                        : 'AWAITING_CONFIRMATION',
+                  triageAnswers: { ...EMPTY_TRIAGE_ANSWERS },
+                  hazards: { fire: false, entrapment: false, hazard: false },
+                  assignedUnitIds: [],
+                  recommendedHospitalId: null,
+                  notes: ['Received live from Android APK via zero-account local /notify relay.'],
+                  flags: ['APK_LIVE_RELAY'],
+                  version: 1
+                };
+              }
+            }
+            return changed ? next : prev;
+          });
+        })
+        .catch(() => {
+          // Ignore polling failures when offline
         });
-      },
-      (errMsg) => setOfflineBanner(errMsg)
-    );
+    }, 2000);
+
+    return () => window.clearInterval(pollTimer);
   }, []);
+
+  // Multi-tab zero-account BroadcastChannel sync (Dispatcher <-> Responder <-> Hospital tabs on same machine)
+  const syncChannelRef = useRef<BroadcastChannel | null>(null);
+  const applyingRemoteSyncRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const ch = new BroadcastChannel('lifeline_dispatch_sync_v1');
+    syncChannelRef.current = ch;
+    ch.onmessage = (ev: MessageEvent<{
+      incidents: AppIncident[];
+      dispatchStates: Record<string, IncidentDispatchState>;
+      units: DispatchUnit[];
+      hospitals: Hospital[];
+      auditLog: AuditLogEntry[];
+    }>) => {
+      if (!ev.data) return;
+      applyingRemoteSyncRef.current = true;
+      setIncidents(ev.data.incidents);
+      setDispatchStates(ev.data.dispatchStates);
+      setUnits(ev.data.units);
+      setHospitals(ev.data.hospitals);
+      setAuditLog(ev.data.auditLog);
+      window.setTimeout(() => {
+        applyingRemoteSyncRef.current = false;
+      }, 50);
+    };
+    return () => {
+      ch.close();
+      syncChannelRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (applyingRemoteSyncRef.current || !syncChannelRef.current) return;
+    syncChannelRef.current.postMessage({
+      incidents,
+      dispatchStates,
+      units,
+      hospitals,
+      auditLog: auditLog.slice(0, 40)
+    });
+  }, [incidents, dispatchStates, units.map((u) => `${u.unitId}:${u.status}:${u.activeIncidentId}`).join(','), hospitals, auditLog.length]);
 
   // Load real street geometry for the 4 simulated Bengaluru traffic corridors (fetched once, cached)
   useEffect(() => {
