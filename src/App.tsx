@@ -1,5 +1,822 @@
+import { useEffect, useMemo, useState } from 'react';
+import { createBengaluruSeed } from './data/bengaluruSeed';
+import {
+  advancePreArrivalOffer,
+  allocateMultiplePatients,
+  reassignOnResponderFailure,
+  type PreArrivalOffer
+} from './lib/hospitalWorkflow';
+import { assignSimultaneousIncidents, type HungarianAssignment } from './lib/hungarian';
+import { buildSingleIncidentRecommendation } from './lib/recommend';
+import type { SimulationScenario } from './lib/scenarios';
+import { moveUnitToward } from './lib/simulation';
+import {
+  checkReportRateLimit,
+  txAssignUnitsAndReserveBeds,
+  txReleaseIncidentResources
+} from './lib/transactions';
+import { EMPTY_TRIAGE_ANSWERS, evaluateTriage } from './lib/triage';
+import type {
+  AppIncident,
+  AuditLogEntry,
+  DispatchLevel,
+  DispatchUnit,
+  HazardFlags,
+  Hospital,
+  IncidentDispatchState,
+  RoadClosure,
+  TriageAnswers
+} from './types/domain';
 import { DashboardScreen } from './components/DashboardScreen';
+import { HospitalsScreen } from './components/HospitalsScreen';
+import { LoginScreen, type SessionUser } from './components/LoginScreen';
+import { MetricsScreen } from './components/MetricsScreen';
+import { QueueScreen } from './components/QueueScreen';
+import { ResponderView } from './components/ResponderView';
+import { SimulatorScreen } from './components/SimulatorScreen';
+import { TimelineScreen } from './components/TimelineScreen';
+import { UnitsScreen } from './components/UnitsScreen';
+
+type NavTab =
+  | 'Dashboard'
+  | 'Queue'
+  | 'Units'
+  | 'Hospitals'
+  | 'Timeline'
+  | 'Simulator'
+  | 'Metrics'
+  | 'Responder view'
+  | 'Hospital view';
 
 export function App() {
-  return <DashboardScreen />;
+  const [initialSeed] = useState(() => createBengaluruSeed(Date.now()));
+  const [sessionUser, setSessionUser] = useState<SessionUser | null>({
+    uid: 'disp-01',
+    displayName: 'Meera Nair',
+    role: 'dispatcher'
+  });
+  const [activeNav, setActiveNav] = useState<NavTab>('Dashboard');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [autoDispatchDemo, setAutoDispatchDemo] = useState(false);
+
+  const [incidents, setIncidents] = useState<AppIncident[]>(initialSeed.incidents);
+  const [dispatchStates, setDispatchStates] = useState<Record<string, IncidentDispatchState>>(
+    initialSeed.dispatchStates
+  );
+  const [units, setUnits] = useState<DispatchUnit[]>(initialSeed.units);
+  const [hospitals, setHospitals] = useState<Hospital[]>(initialSeed.hospitals);
+  const [closures, setClosures] = useState<RoadClosure[]>(initialSeed.closures);
+  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>(initialSeed.auditLog);
+  const [processedKeys, setProcessedKeys] = useState<string[]>([]);
+
+  const [trafficFactor, setTrafficFactor] = useState(1.0);
+  const [weatherFactor, setWeatherFactor] = useState(1.0);
+  const [routingServiceDown, setRoutingServiceDown] = useState(false);
+  const [offlineBanner, setOfflineBanner] = useState<string | null>(null);
+  const [simRunning, setSimRunning] = useState(false);
+
+  const [selectedIncidentId, setSelectedIncidentId] = useState<string>('INC-2612-014');
+  const [hungarianPlan, setHungarianPlan] = useState<HungarianAssignment[]>([]);
+  const [preArrivalOffers, setPreArrivalOffers] = useState<PreArrivalOffer[]>([]);
+  const [recentReportsByUser, setRecentReportsByUser] = useState<Record<string, number[]>>({});
+  const [toast, setToast] = useState<string | null>(null);
+
+  // 1-second clock tick + automatic 60 s pre-arrival offer timeout evaluation
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Moving-unit simulation tick
+  const stepMovement = () => {
+    const tickNow = Date.now();
+    setUnits((prevUnits) =>
+      prevUnits.map((u) => {
+        if ((u.status !== 'assigned' && u.status !== 'en_route') || !u.activeIncidentId) return u;
+        const target = incidents.find((i) => i.incidentId === u.activeIncidentId);
+        if (!target || target.latitude === null || target.longitude === null) return u;
+        const moved = moveUnitToward(u, target.latitude, target.longitude, 0.0028, tickNow);
+        if (moved.arrived) {
+          return { ...moved.unit, status: 'on_scene' };
+        }
+        return { ...moved.unit, status: 'en_route' };
+      })
+    );
+  };
+
+  useEffect(() => {
+    if (!simRunning) return;
+    const t = window.setInterval(stepMovement, 1400);
+    return () => window.clearInterval(t);
+  }, [simRunning, incidents]);
+
+  // Evaluate 60 s pre-arrival timeouts automatically
+  useEffect(() => {
+    const hasExpired = preArrivalOffers.some((o) => o.status === 'pending' && nowMs >= o.expiresAt);
+    if (!hasExpired) return;
+    const inc = incidents.find((i) => i.incidentId === selectedIncidentId) ?? incidents[0];
+    if (!inc || inc.latitude === null || inc.longitude === null) return;
+    const triage = evaluateTriage(
+      inc,
+      dispatchStates[inc.incidentId]?.triageAnswers ?? EMPTY_TRIAGE_ANSWERS,
+      dispatchStates[inc.incidentId]?.hazards ?? { fire: false, entrapment: false, hazard: false }
+    );
+    const next = advancePreArrivalOffer(
+      preArrivalOffers,
+      inc.latitude,
+      inc.longitude,
+      triage.level,
+      triage.requiredCapabilities,
+      hospitals,
+      closures,
+      nowMs,
+      `${inc.incidentId} (${triage.level})`
+    );
+    setPreArrivalOffers(next.offers);
+    if (next.alert) {
+      setToast(next.alert);
+      appendAudit('PRE_ARRIVAL_TIMEOUT', inc.incidentId, { activeDestinationId: next.activeDestinationId }, next.alert);
+    }
+  }, [nowMs]);
+
+  const triageById = useMemo(() => {
+    const map: Record<string, ReturnType<typeof evaluateTriage>> = {};
+    for (const inc of incidents) {
+      const ds = dispatchStates[inc.incidentId];
+      map[inc.incidentId] = evaluateTriage(
+        inc,
+        ds?.triageAnswers ?? EMPTY_TRIAGE_ANSWERS,
+        ds?.hazards ?? { fire: false, entrapment: false, hazard: false }
+      );
+    }
+    return map;
+  }, [incidents, dispatchStates]);
+
+  const levelsById = useMemo(() => {
+    const map: Record<string, DispatchLevel> = {};
+    for (const inc of incidents) map[inc.incidentId] = triageById[inc.incidentId].level;
+    return map;
+  }, [incidents, triageById]);
+
+  const appendAudit = (
+    action: string,
+    incidentId: string | null,
+    inputs: Record<string, unknown>,
+    reason: string
+  ) => {
+    const entry: AuditLogEntry = {
+      logId: `LOG-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+      timestamp: Date.now(),
+      actorName: sessionUser?.displayName ?? 'System',
+      actorRole: sessionUser?.role ?? 'dispatcher',
+      action,
+      incidentId,
+      inputs,
+      reason
+    };
+    setAuditLog((prev) => [entry, ...prev].slice(0, 120));
+  };
+
+  const handleToggleHazard = (incidentId: string, key: keyof HazardFlags) => {
+    const current = dispatchStates[incidentId].hazards[key];
+    setDispatchStates((prev) => ({
+      ...prev,
+      [incidentId]: {
+        ...prev[incidentId],
+        hazards: { ...prev[incidentId].hazards, [key]: !current },
+        version: prev[incidentId].version + 1
+      }
+    }));
+    appendAudit(
+      'HAZARD_FLAG_CHANGED',
+      incidentId,
+      { hazard: key, value: !current },
+      `Dispatcher ${!current ? 'marked' : 'cleared'} ${key} hazard flag.`
+    );
+  };
+
+  const handleConfirmDispatch = (incidentId: string) => {
+    const inc = incidents.find((i) => i.incidentId === incidentId);
+    const ds = dispatchStates[incidentId];
+    if (!inc || !ds) return;
+    const rec = buildSingleIncidentRecommendation(
+      inc,
+      triageById[incidentId],
+      units,
+      hospitals,
+      incidents,
+      closures,
+      Date.now(),
+      trafficFactor,
+      weatherFactor
+    );
+    const unitIds = rec.units.map((u) => u.unit.unitId);
+    if (unitIds.length === 0) {
+      setToast('No suitable fresh units available to assign. Incident remains flagged.');
+      return;
+    }
+
+    const res = txAssignUnitsAndReserveBeds(
+      { units, hospitals, dispatchStates, auditLog, processedKeys },
+      {
+        idempotencyKey: `confirm-${incidentId}-v${ds.version}`,
+        incidentId,
+        unitIds,
+        expectedVersion: ds.version,
+        hospitalReservations: rec.hospital ? [{ hospitalId: rec.hospital.hospital.hospitalId, beds: 1 }] : [],
+        actorName: sessionUser?.displayName ?? 'Dispatcher',
+        actorRole: sessionUser?.role ?? 'dispatcher',
+        reason: `Confirmed recommended ${triageById[incidentId].level} assignment (${unitIds.join(', ')}).`,
+        nowMs: Date.now()
+      }
+    );
+    if (!res.ok) {
+      setToast(res.reason);
+      return;
+    }
+    setUnits(res.next.units);
+    setHospitals(res.next.hospitals);
+    setDispatchStates(res.next.dispatchStates);
+    setAuditLog(res.next.auditLog);
+    setProcessedKeys(res.next.processedKeys);
+    setToast(`Dispatched ${unitIds.join(', ')} to ${incidentId} (atomic transaction logged).`);
+  };
+
+  const handleOverrideDispatch = (incidentId: string, unitId: string, reasonCode: string, note: string) => {
+    const ds = dispatchStates[incidentId];
+    if (!ds) return;
+    const res = txAssignUnitsAndReserveBeds(
+      { units, hospitals, dispatchStates, auditLog, processedKeys },
+      {
+        idempotencyKey: `override-${incidentId}-${unitId}-v${ds.version}`,
+        incidentId,
+        unitIds: [unitId],
+        expectedVersion: ds.version,
+        actorName: sessionUser?.displayName ?? 'Dispatcher',
+        actorRole: sessionUser?.role ?? 'dispatcher',
+        reason: `Override (${reasonCode}): ${note}`,
+        overridden: true,
+        overrideReason: `${reasonCode}: ${note}`,
+        nowMs: Date.now()
+      }
+    );
+    if (!res.ok) {
+      setToast(res.reason);
+      return;
+    }
+    setUnits(res.next.units);
+    setHospitals(res.next.hospitals);
+    setDispatchStates(res.next.dispatchStates);
+    setAuditLog(res.next.auditLog);
+    setProcessedKeys(res.next.processedKeys);
+    setToast(`Override logged and ${unitId} assigned to ${incidentId}.`);
+  };
+
+  const handleConfirmSafe = (incidentId: string) => {
+    const ds = dispatchStates[incidentId];
+    if (!ds) return;
+    const res = txReleaseIncidentResources(
+      { units, hospitals, dispatchStates, auditLog, processedKeys },
+      {
+        incidentId,
+        hospitalIdToRelease: ds.recommendedHospitalId,
+        bedsToRelease: 1,
+        actorName: sessionUser?.displayName ?? 'Dispatcher',
+        actorRole: sessionUser?.role ?? 'dispatcher',
+        reason: 'Dispatcher confirmed safe / stand down and released units & bed reservation.',
+        nowMs: Date.now()
+      }
+    );
+    if (!res.ok) {
+      setToast(res.reason);
+      return;
+    }
+    setUnits(res.next.units);
+    setHospitals(res.next.hospitals);
+    setDispatchStates(res.next.dispatchStates);
+    setAuditLog(res.next.auditLog);
+    setToast(`Marked ${incidentId} safe; released assigned units and reserved bed.`);
+  };
+
+  const handleRunHungarian = () => {
+    const jobs = incidents
+      .filter((inc) => dispatchStates[inc.incidentId]?.status === 'AWAITING_CONFIRMATION')
+      .map((inc) => ({
+        incident: inc,
+        level: levelsById[inc.incidentId],
+        waitMinutes: Math.max(0, (Date.now() - inc.eventTimestamp) / 60000)
+      }));
+    const plan = assignSimultaneousIncidents(jobs, units, closures, Date.now(), trafficFactor, weatherFactor);
+    setHungarianPlan(plan);
+    appendAudit(
+      'HUNGARIAN_PLAN_COMPUTED',
+      null,
+      { count: plan.length, served: plan.filter((p) => p.unitId).length },
+      'Computed optimal joint assignment across awaiting incidents using Hungarian algorithm.'
+    );
+    setToast(`Computed Hungarian plan for ${plan.length} awaiting incident(s).`);
+  };
+
+  const handleApplyHungarian = () => {
+    let snap = { units, hospitals, dispatchStates, auditLog, processedKeys };
+    let applied = 0;
+    for (const p of hungarianPlan) {
+      if (!p.unitId) continue;
+      const ds = snap.dispatchStates[p.incidentId];
+      if (!ds) continue;
+      const res = txAssignUnitsAndReserveBeds(snap, {
+        idempotencyKey: `hungarian-${p.incidentId}-${p.unitId}-v${ds.version}`,
+        incidentId: p.incidentId,
+        unitIds: [p.unitId],
+        expectedVersion: ds.version,
+        actorName: sessionUser?.displayName ?? 'Dispatcher',
+        actorRole: sessionUser?.role ?? 'dispatcher',
+        reason: `Applied Hungarian optimal assignment (eff. weight ${p.effectiveWeight}, ETA ${p.etaMinutes} min).`,
+        nowMs: Date.now()
+      });
+      if (res.ok) {
+        snap = res.next;
+        applied++;
+      }
+    }
+    setUnits(snap.units);
+    setHospitals(snap.hospitals);
+    setDispatchStates(snap.dispatchStates);
+    setAuditLog(snap.auditLog);
+    setProcessedKeys(snap.processedKeys);
+    setHungarianPlan([]);
+    setToast(`Applied ${applied} Hungarian assignment(s) atomically.`);
+  };
+
+  const handleMergeDuplicate = (duplicateId: string, parentId: string) => {
+    setDispatchStates((prev) => ({
+      ...prev,
+      [duplicateId]: {
+        ...prev[duplicateId],
+        status: 'CANCELLED',
+        duplicateOf: parentId,
+        version: prev[duplicateId].version + 1
+      }
+    }));
+    appendAudit('DUPLICATE_MERGED', duplicateId, { parentId }, `Dispatcher confirmed duplicate report and merged into ${parentId}.`);
+    setToast(`Merged ${duplicateId} into ${parentId}.`);
+  };
+
+  const handleTestMultiPatient = (incidentId: string, count: number) => {
+    const inc = incidents.find((i) => i.incidentId === incidentId);
+    if (!inc || inc.latitude === null || inc.longitude === null) return;
+    const pts = Array.from({ length: count }, (_, idx) => ({
+      patientIndex: idx + 1,
+      level: (idx < 2 ? 'D1' : 'D2') as DispatchLevel,
+      requiredCapabilities: idx === 0 ? (['surgery', 'blood', 'icu'] as const) : idx === 1 ? (['resuscitate'] as const) : (['orthopaedics'] as const)
+    })).map((p) => ({ ...p, requiredCapabilities: [...p.requiredCapabilities] }));
+    const res = allocateMultiplePatients(pts, inc.latitude, inc.longitude, hospitals, closures, Date.now());
+    setHospitals(res.updatedHospitals);
+    appendAudit(
+      'MULTI_PATIENT_ALLOCATED',
+      incidentId,
+      { allocations: res.allocations, massCasualtyFlag: res.massCasualtyFlag },
+      `Split ${count} patients across hospitals (mass casualty flag: ${res.massCasualtyFlag}).`
+    );
+    setToast(
+      `Allocated ${count} patients (${res.allocations.map((a) => `P${a.patientIndex}:${a.level}→${a.hospitalName}`).join(', ')})${res.massCasualtyFlag ? ' — MASS CASUALTY FLAGGED' : ''}.`
+    );
+  };
+
+  const handleUpdateHospital = (hospitalId: string, patch: Partial<Hospital>, reason: string) => {
+    setHospitals((prev) => prev.map((h) => (h.hospitalId === hospitalId ? { ...h, ...patch } : h)));
+    appendAudit('HOSPITAL_READINESS_UPDATED', null, { hospitalId, patch }, reason);
+  };
+
+  const handleSendTestPreArrival = () => {
+    const inc = incidents.find((i) => i.incidentId === selectedIncidentId) ?? incidents[0];
+    if (!inc || inc.latitude === null || inc.longitude === null) return;
+    const triage = triageById[inc.incidentId];
+    const next = advancePreArrivalOffer(
+      [],
+      inc.latitude,
+      inc.longitude,
+      triage.level,
+      triage.requiredCapabilities,
+      hospitals,
+      closures,
+      Date.now(),
+      `${inc.incidentId} · ${triage.level} · Needs: ${triage.requiredCapabilities.join(', ') || 'General ED'}`
+    );
+    setPreArrivalOffers(next.offers);
+    appendAudit('PRE_ARRIVAL_SENT', inc.incidentId, { offer: next.offers[0] }, 'Sent 60 s pre-arrival alert to hospital.');
+    setToast(`Pre-arrival alert sent to ${next.offers[0]?.hospitalName ?? 'hospital'} (60 s timer started).`);
+  };
+
+  const handleRespondPreArrival = (hospitalId: string, decision: 'accepted' | 'declined') => {
+    const updated = preArrivalOffers.map((o) =>
+      o.hospitalId === hospitalId && o.status === 'pending' ? { ...o, status: decision } : o
+    );
+    if (decision === 'accepted') {
+      setPreArrivalOffers(updated);
+      appendAudit('PRE_ARRIVAL_ACCEPTED', selectedIncidentId, { hospitalId }, 'Hospital accepted pre-arrival alert.');
+      setToast(`${hospitalId} accepted the pre-arrival alert.`);
+      return;
+    }
+    const inc = incidents.find((i) => i.incidentId === selectedIncidentId) ?? incidents[0];
+    if (inc && inc.latitude !== null && inc.longitude !== null) {
+      const triage = triageById[inc.incidentId];
+      const next = advancePreArrivalOffer(
+        updated,
+        inc.latitude,
+        inc.longitude,
+        triage.level,
+        triage.requiredCapabilities,
+        hospitals,
+        closures,
+        Date.now(),
+        `${inc.incidentId} (${triage.level})`
+      );
+      setPreArrivalOffers(next.offers);
+      appendAudit('PRE_ARRIVAL_DECLINED', inc.incidentId, { declinedBy: hospitalId, nextOffer: next.activeDestinationId }, next.alert ?? 'Declined; cascaded to next hospital.');
+      setToast(next.alert ?? 'Hospital declined; offered next facility.');
+    }
+  };
+
+  const handleResponderFailure = (unitId: string, reason: 'declined' | 'timeout_30s' | 'breakdown' | 'offline') => {
+    const u = units.find((x) => x.unitId === unitId);
+    if (!u || !u.activeIncidentId) return;
+    const incId = u.activeIncidentId;
+    const res = reassignOnResponderFailure(unitId, incId, units, reason, Date.now());
+    setUnits(res.units);
+    setDispatchStates((prev) => ({
+      ...prev,
+      [incId]: {
+        ...prev[incId],
+        assignedUnitIds: res.replacementUnitId ? [res.replacementUnitId] : [],
+        status: res.replacementUnitId ? 'DISPATCHED' : 'QUEUED_NO_UNITS',
+        version: prev[incId].version + 1
+      }
+    }));
+    appendAudit('RESPONDER_REASSIGNED', incId, { failedUnitId: unitId, replacementUnitId: res.replacementUnitId, reason }, res.alert);
+    setToast(res.alert);
+  };
+
+  const handleUpdateTriage = (incidentId: string, patch: Partial<TriageAnswers>) => {
+    setDispatchStates((prev) => ({
+      ...prev,
+      [incidentId]: {
+        ...prev[incidentId],
+        triageAnswers: {
+          ...prev[incidentId].triageAnswers,
+          ...patch,
+          updatedAt: Date.now(),
+          updatedByRole: sessionUser?.role === 'responder' ? 'responder' : 'dispatcher'
+        },
+        version: prev[incidentId].version + 1
+      }
+    }));
+    appendAudit('TRIAGE_UPDATED', incidentId, patch, 'Updated patient triage; level & hospital requirements recalculated.');
+  };
+
+  const handleLoadScenario = (sc: SimulationScenario) => {
+    const loaded = sc.build(Date.now());
+    setIncidents(loaded.incidents);
+    setDispatchStates(loaded.dispatchStates);
+    setUnits(loaded.units);
+    setHospitals(loaded.hospitals);
+    setClosures(loaded.closures);
+    setAuditLog(loaded.auditLog);
+    setRoutingServiceDown(Boolean(loaded.routingServiceDown));
+    setOfflineBanner(loaded.offlineBanner ?? null);
+    setHungarianPlan([]);
+    setPreArrivalOffers([]);
+    setSelectedIncidentId(loaded.incidents[0]?.incidentId ?? '');
+    setSimRunning(false);
+    setToast(`Loaded scenario: ${sc.title}`);
+    setActiveNav('Dashboard');
+  };
+
+  const handleTriggerFakeIncident = () => {
+    const id = `INC-SIM-${Math.floor(100 + Math.random() * 899)}`;
+    const now = Date.now();
+    const score = Math.floor(45 + Math.random() * 52);
+    const inc: AppIncident = {
+      incidentId: id,
+      userId: 'usr-sim-rand',
+      displayName: `Demo Caller ${id.slice(-3)}`,
+      eventTimestamp: now - 10_000,
+      escalationTimestamp: now - 5_000,
+      latitude: Number((12.93 + Math.random() * 0.08).toFixed(5)),
+      longitude: Number((77.58 + Math.random() * 0.08).toFixed(5)),
+      locationAccuracyMeters: Math.round(12 + Math.random() * 60),
+      locationTimestamp: now - 8_000,
+      priority: score >= 80 ? 'CRITICAL' : 'HIGH',
+      score,
+      userResponse: score >= 80 ? 'HELP' : 'NO_RESPONSE',
+      deliveryStatus: 'DELIVERED',
+      state: 'ESCALATED'
+    };
+    setIncidents((prev) => [inc, ...prev]);
+    setDispatchStates((prev) => ({
+      ...prev,
+      [id]: {
+        incidentId: id,
+        status: 'AWAITING_CONFIRMATION',
+        triageAnswers: { ...EMPTY_TRIAGE_ANSWERS },
+        hazards: { fire: false, entrapment: false, hazard: false },
+        assignedUnitIds: [],
+        recommendedHospitalId: null,
+        notes: ['Injected simulated app incident.'],
+        flags: [],
+        version: 1
+      }
+    }));
+    appendAudit('INCIDENT_RECEIVED', id, { score, userResponse: inc.userResponse }, 'Simulated app report ingested.');
+    setToast(`Injected ${id} (score ${score}).`);
+  };
+
+  const handleTriggerRateLimitTest = () => {
+    const now = Date.now();
+    const uid = 'usr-demo-repeat';
+    const check = checkReportRateLimit(uid, recentReportsByUser, now);
+    setRecentReportsByUser((prev) => ({
+      ...prev,
+      [uid]: [...(prev[uid] ?? []).filter((t) => now - t <= 60_000), now]
+    }));
+    appendAudit(
+      check.flagged ? 'RATE_LIMIT_FLAGGED' : 'REPORT_ACCEPTED',
+      null,
+      { userId: uid, countInWindow: check.countInWindow },
+      check.reason ?? `Accepted report ${check.countInWindow}/2 within 60 s window.`
+    );
+    setToast(check.reason ?? `Report ${check.countInWindow}/2 accepted — click again to trigger rate-limit flag.`);
+  };
+
+  const formatClock = (ms: number) =>
+    new Date(ms).toLocaleTimeString('en-IN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+  const availAls = units.filter((u) => u.type === 'AMBULANCE_ALS' && u.status === 'available').length;
+  const availBls = units.filter((u) => u.type === 'AMBULANCE_BLS' && u.status === 'available').length;
+  const acceptingHosp = hospitals.filter((h) => h.accepting).length;
+  const unconfirmedD1 = incidents.filter(
+    (i) => levelsById[i.incidentId] === 'D1' && dispatchStates[i.incidentId]?.status === 'AWAITING_CONFIRMATION'
+  ).length;
+
+  const navTabs: NavTab[] =
+    sessionUser?.role === 'responder'
+      ? ['Responder view']
+      : sessionUser?.role === 'hospital'
+        ? ['Hospital view']
+        : ['Dashboard', 'Queue', 'Units', 'Hospitals', 'Timeline', 'Simulator', 'Metrics', 'Responder view', 'Hospital view'];
+
+  const responderUnit = units.find((u) => u.unitId === (sessionUser?.unitId ?? 'AMB-A1')) ?? units[0];
+  const responderIncident = responderUnit?.activeIncidentId
+    ? incidents.find((i) => i.incidentId === responderUnit.activeIncidentId)
+    : incidents[0];
+
+  return (
+    <div className="app-shell">
+      {/* Permanent SIMULATION banner */}
+      <div className="sim-banner" role="banner" aria-label="Simulation safety warning">
+        <div>
+          <span className="sim-banner-strong">Simulation</span>
+          <span>
+            POC control room — <strong>do not contact 112</strong> or any real emergency service. All units, hospitals, and incidents are fictional Bengaluru demo data.
+          </span>
+        </div>
+        <span className="sim-banner-meta tabular">
+          Demo data · Updated {formatClock(nowMs)} IST
+        </span>
+      </div>
+
+      {/* Database / Quota Offline Warning Banner */}
+      {offlineBanner && (
+        <div className="offline-banner" role="alert">
+          OFFLINE / STALE DATA WARNING: {offlineBanner}
+        </div>
+      )}
+
+      {/* Deep Navy Masthead Header */}
+      <header className="site-header">
+        <div className="brand-group">
+          <h1 className="brand-name">LIFELINE Dispatch</h1>
+          <span className="brand-sub">Control room POC · Bengaluru</span>
+        </div>
+
+        {sessionUser && (
+          <nav className="primary-nav" aria-label="Primary navigation">
+            {navTabs.map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                className={`nav-tab ${activeNav === tab ? 'is-active' : ''}`}
+                onClick={() => setActiveNav(tab)}
+                aria-current={activeNav === tab ? 'page' : undefined}
+              >
+                {tab}
+              </button>
+            ))}
+          </nav>
+        )}
+
+        <div className="header-controls">
+          {sessionUser && (sessionUser.role === 'dispatcher' || sessionUser.role === 'backup_dispatcher') && (
+            <label className={`auto-toggle ${autoDispatchDemo ? 'is-on' : ''}`}>
+              <input
+                type="checkbox"
+                checked={autoDispatchDemo}
+                onChange={(e) => {
+                  setAutoDispatchDemo(e.target.checked);
+                  appendAudit(
+                    'AUTO_DISPATCH_TOGGLED',
+                    null,
+                    { enabled: e.target.checked },
+                    e.target.checked ? 'Demo auto-dispatch enabled.' : 'Demo auto-dispatch disabled.'
+                  );
+                }}
+              />
+              <span>Auto-dispatch demo: {autoDispatchDemo ? 'ON' : 'OFF'}</span>
+            </label>
+          )}
+          {sessionUser ? (
+            <div className="operator-meta" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div>
+                <div className="operator-name">{sessionUser.displayName}</div>
+                <div className="operator-role">{sessionUser.role.replace('_', ' ')}</div>
+              </div>
+              <button type="button" className="nav-logout" onClick={() => setSessionUser(null)}>
+                Switch role
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </header>
+
+      {/* Live status strip */}
+      {sessionUser && (
+        <div className="status-strip" aria-live="polite">
+          <div className="kpi-inline-group">
+            <span className={`kpi-inline ${unconfirmedD1 > 0 ? 'is-alert-chip' : ''}`}>
+              <span className="kpi-inline-label">D1 awaiting confirmation:</span>
+              <span className={`kpi-inline-value tabular ${unconfirmedD1 > 0 ? 'is-alert' : ''}`}>{unconfirmedD1}</span>
+            </span>
+            <span className="kpi-inline">
+              <span className="kpi-inline-label">Available ALS / BLS:</span>
+              <span className="kpi-inline-value tabular">{availAls} / {availBls}</span>
+            </span>
+            <span className="kpi-inline">
+              <span className="kpi-inline-label">Accepting hospitals:</span>
+              <span className="kpi-inline-value tabular">{acceptingHosp} / {hospitals.length}</span>
+            </span>
+            {toast && <span className="badge badge-navy">{toast}</span>}
+          </div>
+          <div className="kpi-inline-group">
+            <span className={`badge ${routingServiceDown ? 'badge-red' : 'badge-amber'}`}>
+              {routingServiceDown ? 'Routing down — straight-line fallback' : 'Routing: Straight-line fallback (cache ready)'}
+            </span>
+            <span className={`badge ${offlineBanner ? 'badge-red' : 'badge-green'}`}>
+              {offlineBanner ? 'Offline (stale cache)' : simRunning ? 'Sim running (live tick)' : 'Local seed live'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Router */}
+      {!sessionUser ? (
+        <LoginScreen
+          onSignIn={(user) => {
+            setSessionUser(user);
+            if (user.role === 'responder') setActiveNav('Responder view');
+            else if (user.role === 'hospital') setActiveNav('Hospital view');
+            else setActiveNav('Dashboard');
+          }}
+        />
+      ) : activeNav === 'Dashboard' ? (
+        <DashboardScreen
+          incidents={incidents}
+          dispatchStates={dispatchStates}
+          triageById={triageById}
+          levelsById={levelsById}
+          units={units}
+          hospitals={hospitals}
+          closures={closures}
+          selectedIncidentId={selectedIncidentId}
+          onSelectIncident={setSelectedIncidentId}
+          trafficFactor={trafficFactor}
+          onChangeTraffic={setTrafficFactor}
+          weatherFactor={weatherFactor}
+          onChangeWeather={setWeatherFactor}
+          onToggleClosure={(id) => {
+            setClosures((prev) => prev.map((c) => (c.id === id ? { ...c, active: !c.active } : c)));
+            appendAudit('ROAD_CLOSURE_TOGGLED', null, { closureId: id }, `Toggled simulated road closure ${id}.`);
+          }}
+          onToggleHazard={handleToggleHazard}
+          onConfirmDispatch={handleConfirmDispatch}
+          onOverrideDispatch={handleOverrideDispatch}
+          onConfirmSafe={handleConfirmSafe}
+          nowMs={nowMs}
+        />
+      ) : activeNav === 'Queue' ? (
+        <QueueScreen
+          incidents={incidents}
+          dispatchStates={dispatchStates}
+          triageById={triageById}
+          nowMs={nowMs}
+          hungarianPlan={hungarianPlan}
+          onRunHungarian={handleRunHungarian}
+          onApplyHungarian={handleApplyHungarian}
+          onMergeDuplicate={handleMergeDuplicate}
+          onOpenOnDashboard={(id) => {
+            setSelectedIncidentId(id);
+            setActiveNav('Dashboard');
+          }}
+          onTestMultiPatient={handleTestMultiPatient}
+        />
+      ) : activeNav === 'Units' ? (
+        <UnitsScreen
+          units={units}
+          nowMs={nowMs}
+          onUpdateUnitStatus={(uid, st) => {
+            setUnits((prev) => prev.map((u) => (u.unitId === uid ? { ...u, status: st, locationUpdatedAt: Date.now() } : u)));
+            appendAudit('UNIT_STATUS_CHANGED', null, { unitId: uid, status: st }, `Updated ${uid} status to ${st}.`);
+          }}
+          onRefreshUnitGps={(uid) => {
+            setUnits((prev) => prev.map((u) => (u.unitId === uid ? { ...u, locationUpdatedAt: Date.now() } : u)));
+            setToast(`Refreshed GPS timestamp for ${uid}.`);
+          }}
+          onSimulateFailure={handleResponderFailure}
+          onAddUnit={(u) => {
+            setUnits((prev) => [...prev, u]);
+            appendAudit('UNIT_ADDED', null, { unitId: u.unitId, type: u.type }, `Added fictional unit ${u.callSign}.`);
+          }}
+        />
+      ) : activeNav === 'Hospitals' || activeNav === 'Hospital view' ? (
+        <HospitalsScreen
+          hospitals={hospitals}
+          restrictedHospitalId={activeNav === 'Hospital view' ? (sessionUser.hospitalId ?? 'HOSP-DEMO-01') : undefined}
+          preArrivalOffers={preArrivalOffers}
+          nowMs={nowMs}
+          onUpdateHospital={handleUpdateHospital}
+          onRespondPreArrival={handleRespondPreArrival}
+          onSendTestPreArrival={handleSendTestPreArrival}
+        />
+      ) : activeNav === 'Timeline' ? (
+        <TimelineScreen auditLog={auditLog} />
+      ) : activeNav === 'Simulator' ? (
+        <SimulatorScreen
+          simRunning={simRunning}
+          onToggleSim={() => setSimRunning((v) => !v)}
+          onStepSim={stepMovement}
+          routingServiceDown={routingServiceDown}
+          onToggleRoutingDown={() => setRoutingServiceDown((v) => !v)}
+          offlineBanner={offlineBanner}
+          onToggleOfflineBanner={() =>
+            setOfflineBanner((prev) =>
+              prev ? null : 'Firestore connection unavailable / free quota exhausted (simulated). Displaying cached snapshot.'
+            )
+          }
+          onLoadScenario={handleLoadScenario}
+          onTriggerRateLimitTest={handleTriggerRateLimitTest}
+          onTriggerFakeIncident={handleTriggerFakeIncident}
+        />
+      ) : activeNav === 'Metrics' ? (
+        <MetricsScreen
+          incidents={incidents}
+          dispatchStates={dispatchStates}
+          units={units}
+          hospitals={hospitals}
+          auditLog={auditLog}
+        />
+      ) : (
+        <ResponderView
+          unit={responderUnit}
+          incident={responderIncident}
+          dispatchState={responderIncident ? dispatchStates[responderIncident.incidentId] : undefined}
+          onAccept={(uid, incId) => {
+            setUnits((prev) => prev.map((u) => (u.unitId === uid ? { ...u, status: 'en_route' } : u)));
+            appendAudit('RESPONDER_ACCEPTED', incId, { unitId: uid }, `${uid} accepted assignment and is en route.`);
+          }}
+          onDecline={(uid) => handleResponderFailure(uid, 'declined')}
+          onStatusChange={(uid, st) => {
+            setUnits((prev) =>
+              prev.map((u) =>
+                u.unitId === uid
+                  ? { ...u, status: st, activeIncidentId: st === 'available' ? null : u.activeIncidentId, locationUpdatedAt: Date.now() }
+                  : u
+              )
+            );
+            appendAudit('RESPONDER_STATUS_UPDATED', responderIncident?.incidentId ?? null, { unitId: uid, status: st }, `${uid} updated status to ${st}.`);
+          }}
+          onUpdateTriage={handleUpdateTriage}
+        />
+      )}
+
+      {/* Grounded Dark-Slate Bottom Audit Trail Bar */}
+      <footer className="audit-bar" aria-label="Recent audit log decisions">
+        <span className="audit-bar-label">Audit log ({auditLog.length}):</span>
+        {auditLog.slice(0, 3).map((entry) => (
+          <span key={entry.logId} className="audit-entry-inline">
+            <strong className="tabular">{formatClock(entry.timestamp)}</strong> · {entry.action}
+            {entry.incidentId ? ` (${entry.incidentId})` : ''} — {entry.actorName}: {entry.reason}
+          </span>
+        ))}
+      </footer>
+    </div>
+  );
 }
